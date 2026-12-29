@@ -6,7 +6,7 @@ The game's code is compiled for the Switch's ARM processor from the community de
 ([f4_decomp](https://github.com/momusdigital/f4_decomp)): no emulator, no JIT. A platform layer stands in for Windows,
 Direct3D 11 runs through DXVK on Vulkan. Everything that is data comes from your own copy of the game at start.
 
-**Status:** version 1.0, the first release. Playable, work in progress. Saving, sound, controller, mods and settlement
+**Status:** version 1.1. Playable, work in progress. Saving, sound, controller, mods and settlement
 building work. See [CHANGELOG.md](CHANGELOG.md).
 
 You need your own PC copy of the game. This repository contains no game files.
@@ -57,21 +57,43 @@ pick **Fallout 4**. Loading takes a while, the first time longest. You can close
 | `resolution = auto` | 900p in handheld, 1080p in the dock; or `720`, `900`, `1080` |
 | `fsr = auto` | the picture is enlarged to the screen by AMD FSR 1; `off`, or `3` for FSR 3 (sharper, much slower) |
 | `detail = medium` | how far things are drawn: `lean` (fastest), `medium`, `full` |
-| `gpu_clock = auto` | speed of the graphics chip, see below; `off`, `1007`, `1389` |
+| `gpu_clock = 1007` | speed of the graphics chip, see [Overclocking](#overclocking-experimental); `1389` or `off` |
+| `ram_clock = off` | speed of the memory, see [Overclocking](#overclocking-experimental); `auto`, `3750`, `3200` or `off` |
 | `place_in_red = on` | in settlements, things may be placed where they are normally red; `off` for the game's own rules (the file of the release sets `off`) |
 | `button_pictures = switch` | needs one file you make yourself, see below; `xbox` for the original pictures |
 | `videos = on` | needs files you make yourself, see below; `off` plays none |
 | `mods = on` | `off` puts the plugin list aside |
 | `effects = off` | a few smoke and glow effects crash the graphics chip and are left out; `on` draws them |
 
-**About `gpu_clock`:** without the line the game asks the console for 1389 MHz, the most the console itself offers. That
-is far more than handheld mode normally uses (561 MHz): it gets warmer and the battery empties faster. Nothing is changed
-permanently and no voltage is touched; at 80 °C it goes down by itself. The `fo4_options.txt` of the release sets `1007`,
-the speed the console uses in the dock. Raise it at your own risk.
-
 Saves are in `sdmc:/switch/fo4/user/Documents/My Games/Fallout4/Saves/`. To update, replace only `fo4.nro`.
 
 If something goes wrong, `sdmc:/switch/fo4/fo4.log` has the log of the last run, `fo4_old1.log` the one before.
+
+### Overclocking (experimental)
+
+Off unless you turn it on, and at your own risk. In `fo4_options.txt`, change these two lines and start the game again:
+
+```
+gpu_clock = 1389
+ram_clock = auto
+```
+
+| | Without it | With it |
+| --- | --- | --- |
+| Graphics chip | 1007 MHz, the speed the console uses in the dock | 1389 MHz, the most the console itself offers |
+| Memory | what the system gives: 2133 MHz in handheld, 3200 in the dock | the first of 4266, 3750 and 3200 MHz that the console accepts, never more than it says its memory can do |
+
+- **Plug in a charger.** On battery the graphics chip works at about 60 % of its speed.
+- The two can be used separately. `ram_clock = 3750` or `3200` sets a lower limit for the memory.
+- It gets warmer and the battery empties faster. At 80 °C both go down until the console has cooled down.
+- No voltage is touched and nothing is permanent: both end with the game.
+- **Memory that is too fast for your console can damage data without a message**: saves, and other files on the SD card
+  or in the console. Back up your saves first. If anything odd happens, set `ram_clock = off`.
+- Don't use another overclocking tool at the same time.
+- `fo4.log` says what the console gave: look for `graphics clock` and `memory clock`.
+- Tried on one console, in handheld: the graphics chip for 44 minutes, the memory (3750 MHz) for three and a half.
+
+The processor always runs at 1702 MHz, the most the console offers; there is nothing to set.
 
 ### Switch button pictures
 

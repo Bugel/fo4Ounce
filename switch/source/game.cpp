@@ -98,7 +98,7 @@ extern "C" void f4_watch(u32 id, u32 handle, int begins)
 {
     for (auto &s : g_seen) { u32 none = begins ? 0 : handle; if (s.handle.compare_exchange_strong(none, begins ? handle : 0)) { s.id = id; return; } }
 }
-static u32 g_clock_mhz(); static u32 g_gpu_mhz(); static void keep_gpu(); static std::atomic<int> g_heat{-1};   // the chip's temperature, -1: not known
+static u32 g_clock_mhz(); static u32 g_gpu_mhz(); static u32 g_ram_mhz(); static void keep_gpu(); static std::atomic<int> g_heat{-1};   // the chip's temperature, -1: not known
 extern "C" { extern volatile uint64_t f4_wait_us, f4_gpu_idle_us, f4_cs_idle_us; extern volatile uint32_t f4_frames; extern size_t f4_vm_committed, f4_vm_reserved; void f4_rescue_init(void); extern int f4_place_in_red; void f4_rescue_state(int *, int *); extern int f4_pool_on; }
 #define AT(a) (f4_image + ((a) - F4_BASE))
 static int g_fsr; static float g_scale = 1.0f;
@@ -120,7 +120,7 @@ static void watcher(void *)
         (void)lived;
         if (g_fsr) { static int mark; const char *f = "sdmc:/switch/fo4/user/fsr_try"; if (!mark && f4_fsr_count) { mark = 1; if (FILE *k = fopen(f, "w")) fclose(k); f4_log("%.2f s  FSR 3 begins\n", now()); } if (mark == 1 && f4_fsr_count > 300) { mark = 2; remove(f); f4_log("%.2f s  FSR 3: 300 pictures made\n", now()); }
             static bool bad; if (f4_fsr_failed && !bad) { bad = true; f4_log("FSR 3 can't be used here (see above): the world at the full size\n"); } }
-        { static double last; static u32 was; double t = now(); if (t - last >= 10) { u32 f = f4_frames; int no, gave; f4_rescue_state(&no, &gave); f4_log("%.0f s  %.1f pictures a second, %lu MB free, ranges %zu of %zu MB used, processor %u MHz, chip %u MHz, %d C, %d blocks refused; the game waits %.0f%%, the chip idles %.0f%%, the drawing thread idles %.0f%%; FSR %d, scale %.2f\n", t, (f - was) / (t - last), heapGetFreeSize() >> 20, f4_vm_committed >> 20, f4_vm_reserved >> 20, g_clock_mhz(), g_gpu_mhz(), g_heat.load(), no, share(0, f4_wait_us, t - last), share(1, f4_gpu_idle_us, t - last), share(2, f4_cs_idle_us, t - last), f4_fsr_count, *(float *)AT(0x143850cb8)); last = t; was = f; } }
+        { static double last; static u32 was; double t = now(); if (t - last >= 10) { u32 f = f4_frames; int no, gave; f4_rescue_state(&no, &gave); f4_log("%.0f s  %.1f pictures a second, %lu MB free, ranges %zu of %zu MB used, processor %u MHz, chip %u MHz, memory %u MHz, %d C, %d blocks refused; the game waits %.0f%%, the chip idles %.0f%%, the drawing thread idles %.0f%%; FSR %d, scale %.2f\n", t, (f - was) / (t - last), heapGetFreeSize() >> 20, f4_vm_committed >> 20, f4_vm_reserved >> 20, g_clock_mhz(), g_gpu_mhz(), g_ram_mhz(), g_heat.load(), no, share(0, f4_wait_us, t - last), share(1, f4_gpu_idle_us, t - last), share(2, f4_cs_idle_us, t - last), f4_fsr_count, *(float *)AT(0x143850cb8)); last = t; was = f; } }
         int n = snprintf(b, sizeof b, "%.2f s, initializer %d\n", now(), f4_start_at);
         for (int i = 0; i < 96; i++)
         {
@@ -185,9 +185,12 @@ static void *run(void *)
     f4_log("%.2f s  WinMain gave %d\n", now(), code); g_state = 1; return nullptr;
 }
 // ---- the processor's clock, as in the FNV port (host_window_switch2.cpp): an app starts at about 1100 MHz; the highest rate the console offers (1702 MHz there) has to be asked for. The session stays open,
-// closing it lets the clock fall back. Memory keeps its default.
+// closing it lets the clock fall back.
 // The graphics chip limits the game in the hands. The system gives it 561 MHz there, 1007 in the dock. No voltages, nothing kept: the session ends with the app.
 // 1389 MHz, the highest the console offers, is what auto means. Only a chip at 80 C brings it down to 1007, and at 70 C it goes up again.
+// What counts without a line in fo4_options.txt: neither above what the dock has unless its player asks for it.
+#define GPU_CLOCK "1007"
+#define RAM_CLOCK "off"
 static ClkrstSession g_clock; static bool g_clock_open; static u32 g_clock_want; static std::atomic<u32> g_clock_now;
 static u32 g_clock_mhz() { return g_clock_now / 1000000; }
 static void raise_clock()
@@ -215,7 +218,7 @@ static void heat_open()
 }
 static void raise_gpu()   // fo4_options.txt: gpu_clock = auto | off | <MHz>; auto is 1389
 {
-    heat_open(); const char *o = f4_option("gpu_clock", "auto"); if (!strcmp(o, "off")) { f4_log("graphics clock: left as it is (gpu_clock = off)\n"); return; }
+    heat_open(); const char *o = f4_option("gpu_clock", GPU_CLOCK); if (!strcmp(o, "off")) { f4_log("graphics clock: left as it is (gpu_clock = off)\n"); return; }
     if (!g_clock_open && R_FAILED(clkrstInitialize())) { f4_log("graphics clock: no service, it stays as it is\n"); return; }
     Result r = clkrstOpenSession(&g_gpu, PcvModuleId_GPU, 3); if (R_FAILED(r)) { f4_log("graphics clock: no session (%#x), it stays as it is\n", r); return; }
     u32 before = 0, after = 0, rates[32] = {}, most = 0; s32 n = 0; PcvClockRatesListType type = PcvClockRatesListType_Invalid; clkrstGetClockRate(&g_gpu, &before);
@@ -252,6 +255,36 @@ static void keep_gpu()   // set again after sleep, the HOME menu and the dock, h
     if (now_ >= g_gpu_want) { if (again && t >= again) { again = 0; clkrstSetClockRate(&g_gpu, 561000000u); gpu_to(g_gpu_want, "asked for once more, five seconds later"); } return; }   // after sleep the chip was at half its speed with the right number: a try
     if (t - since > 60) { since = t; often = 0; } if (++often > 20) { often = 0; since = t; pause = t + 30; f4_log("%.0f s  graphics clock: the system took it back 20 times in a minute, asked for again in 30 s\n", t); return; }
     clkrstSetClockRate(&g_gpu, g_gpu_want); u32 after = 0; clkrstGetClockRate(&g_gpu, &after); g_gpu_now = after; again = t + 5; f4_log("%.0f s  graphics clock set again: %u -> %u MHz\n", t, now_ / 1000000, after / 1000000);
+}
+// The memory: 2133 MHz in the hands, 3200 in the dock; auto asks for 4266, then 3750, then 3200, never more than the console says its memory can do. Only a refusal leads to the next one: memory that is not stable is not noticed. Same rules as for the graphics chip: set again after sleep,
+// HOME and the dock, 3200 while the chip is at 80 C, how the last run ended does not count, nothing stays after the app.
+static ClkrstSession g_ram; static bool g_ram_open; static u32 g_ram_want, g_ram_full; static std::atomic<u32> g_ram_now; static const u32 g_ram_dock = 3200000000u;
+static u32 g_ram_mhz() { return g_ram_now / 1000000; }
+static u32 ram_set(u32 hz) { Result r = clkrstSetClockRate(&g_ram, hz); u32 after = 0; clkrstGetClockRate(&g_ram, &after); g_ram_now = after; f4_log("%.0f s  memory clock: asked for %u MHz: %s%u MHz\n", now(), hz / 1000000, R_FAILED(r) ? "refused, " : "", after / 1000000); return after; }
+static void raise_ram()   // fo4_options.txt: ram_clock = auto | off | <MHz>; after raise_clock() and raise_gpu()
+{
+    const char *o = f4_option("ram_clock", RAM_CLOCK); bool off = !strcmp(o, "off"); if (!g_clock_open && R_FAILED(clkrstInitialize())) { f4_log("memory clock: no service, it stays as it is\n"); return; }
+    Result r = clkrstOpenSession(&g_ram, PcvModuleId_EMC, 3); if (R_FAILED(r)) { f4_log("memory clock: no session (%#x), it stays as it is\n", r); return; }
+    u32 before = 0, rates[32] = {}, most = 0; s32 n = 0; PcvClockRatesListType type = PcvClockRatesListType_Invalid; clkrstGetClockRate(&g_ram, &before); g_ram_now = before; if (R_FAILED(clkrstGetPossibleClockRates(&g_ram, rates, 32, &type, &n))) n = 0;
+    char list[260] = ""; size_t k = 0; for (s32 i = 0; i < n && i < 32; i++) { if (rates[i] > most) most = rates[i]; if (k < sizeof list - 8) k += snprintf(list + k, sizeof list - k, " %u", rates[i] / 1000000); }
+    f4_log("memory clock: %u MHz now; offered (list type %d):%s\n", before / 1000000, (int)type, n ? list : " nothing"); if (off) { f4_log("memory clock: left as it is (ram_clock = off)\n"); clkrstCloseSession(&g_ram); return; }
+    u32 mhz = !strcmp(o, "auto") ? 4266 : (u32)atoi(o); if (mhz < 1600 || mhz > 4266) { f4_log("memory clock: ram_clock = %s is not between 1600 and 4266, taken as auto\n", o); mhz = 4266; } if (!most) most = g_ram_dock;   // nothing said: no more than in the dock
+    static const u32 steps[] = {4266000000u, 3750000000u, 3200000000u, 2750000000u}; u32 limit = mhz * 1000000u; if (limit > most) limit = most;   // the steps Sky-OC knows; a list of single rates counts more
+    for (int i = 0; i < 4; i++)
+    {
+        u32 t = steps[i]; if (t > limit || t <= before) continue; if (type == PcvClockRatesListType_Discrete) { bool there = false; for (s32 j = 0; j < n && j < 32; j++) there |= rates[j] == t; if (!there) continue; }
+        u32 after = ram_set(t); if (after > before && after <= limit) { g_ram_full = g_ram_want = after; g_ram_open = true; return; }
+        if (after != before) ram_set(before);   // rounded to more than was asked for, or to less than before
+    }
+    f4_log("memory clock: it stays at %u MHz\n", g_ram_mhz()); clkrstCloseSession(&g_ram);
+}
+static void keep_ram()   // once a second
+{
+    if (!g_ram_open) return; static int hot, often; static double since, pause; double t = now(); int h = g_heat; hot = h >= 80 ? hot + 1 : 0;
+    if (hot >= 4 && g_ram_want > g_ram_dock) { f4_log("%.0f s  memory clock: the chip is at %d C\n", t, h); g_ram_want = g_ram_dock; ram_set(g_ram_want); } else if (h > 0 && h <= 70 && g_ram_want < g_ram_full) { f4_log("%.0f s  memory clock: the chip is at %d C again\n", t, h); g_ram_want = g_ram_full; ram_set(g_ram_want); }
+    if (t < pause) return; u32 now_ = 0; if (R_FAILED(clkrstGetClockRate(&g_ram, &now_))) return; g_ram_now = now_; if (now_ >= g_ram_want) return;
+    if (t - since > 60) { since = t; often = 0; } if (++often > 20) { often = 0; since = t; pause = t + 30; f4_log("%.0f s  memory clock: the system took it back 20 times in a minute, asked for again in 30 s\n", t); return; }
+    f4_log("%.0f s  memory clock: the system set it to %u MHz\n", t, now_ / 1000000); ram_set(g_ram_want);
 }
 static void look_at_power()   // only read: battery, charger and what the system says of its voltage, whenever one of them changes (is the chip slower without a charger?)
 {
@@ -324,7 +357,7 @@ int main()
         if (ok) { f = fopen("sdmc:/switch/fo4/user/prefs_1", "w"); if (f) fclose(f); } f4_log("settings for the Switch %s\n", ok ? "written" : "could NOT be written");
     }
     u64 total = 0; svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0); f4_log("Fallout 4 for Switch 2, " __DATE__ " " __TIME__ "; %lu MB for the app\n", total >> 20);
-    f4_log("way %d: %s\n", g_way, g_way == 0 ? "everything" : g_way == 1 ? "no picture of the save in the menu" : g_way == 2 ? "saves are not listed" : "saves are not listed, old memory layout, no shader cache"); raise_clock(); raise_gpu(); f4_rescue_init();
+    f4_log("way %d: %s\n", g_way, g_way == 0 ? "everything" : g_way == 1 ? "no picture of the save in the menu" : g_way == 2 ? "saves are not listed" : "saves are not listed, old memory layout, no shader cache"); raise_clock(); raise_gpu(); raise_ram(); f4_rescue_init();
     { f4_log("placing in red: %s\n", f4_place_in_red ? "on" : "off"); }
     { int ok = f4_catch_crashes(); f4_log("%scrashes %s\n", f4_crash_report(), ok ? "are logged" : "cannot be logged"); }
     if (total < 6ull << 30) f4_log("too little memory: start hbmenu by holding R while opening a game\n");
@@ -337,7 +370,7 @@ int main()
         else for (int i = 1; !g_state; i++) {
             static u32 seen; static int still; if (u32 f = f4_frames; f != seen) seen = f, still = 0; else still++;   // turns without a new picture; none pass while the HOME menu is open
             if (!appletMainLoop()) { bool stuck = still > 600; f4_log("%.2f s  closed from the HOME menu%s\n", now(), stuck ? ", without a picture for ten seconds before" : ""); break; }   // reached only thanks to the lock above
-            svcSleepThread(16000000); if (i % 60 == 0) keep_clock(); keep_gpu(); look_at_power(); }   // focus and the wish to close reach the game through f4_window.c's hook
+            svcSleepThread(16000000); if (i % 60 == 0) { keep_clock(); keep_ram(); } keep_gpu(); look_at_power(); }   // focus and the wish to close reach the game through f4_window.c's hook
         for (int i = 0; !e && !g_state && i < 300; i++) svcSleepThread(16000000);   // asked to close: five seconds for the game to do it itself
         f4_log("%.2f s  end (%d)\n", now(), g_state.load()); let_exit();
     }

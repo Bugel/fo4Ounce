@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1 (2026-12-29)
+
+- New option `ram_clock`: the memory at up to 4266 MHz (experimental, off unless you turn it on).
+- Without `fo4_options.txt` the graphics chip now runs at 1007 MHz instead of 1389. `gpu_clock = 1389` still raises it.
+- The README has a section on overclocking.
+
 ## 1.0 (2026-12-29)
 
 First release.

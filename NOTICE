@@ -1,0 +1,20 @@
+Copyright (c) 2026 Bugel and contributors
+
+Scope of the GPL-3.0 licence in LICENSE
+
+This licence covers only the original work of this project's contributors: the
+platform layer, the tools, the app and the documentation.
+
+It grants no rights in Fallout 4, its program (Fallout4.exe), its data files, or
+anything generated from them. Those belong to their owners, and none of them are
+in this repository.
+
+The files in fix/ are single functions of f4_decomp
+(https://github.com/momusdigital/f4_decomp), whose contributors dedicated their
+own work to the public domain (CC0 1.0), with this project's changes.
+
+Third-party parts keep their own licences:
+  clang/        changed files of LLVM/clang 19   Apache-2.0 WITH LLVM-exception
+  dxvk/f4.patch changes to DXVK 3.2.1            zlib
+  dxvk/fsr/     compiled shaders of AMD FidelityFX FSR 1 and 3   MIT
+  shim/sse2neon_f4.h  sse2neon, changed          MIT

@@ -1,0 +1,2791 @@
+--- a/include/native/windows/windows_base.h
++++ b/include/native/windows/windows_base.h
+@@ -27,7 +27,11 @@
+ 
+ typedef int32_t HRESULT;
+ 
+-typedef wchar_t WCHAR;
++#ifdef __cplusplus
++typedef char16_t WCHAR;   // f4: 2 bytes, as in the game (wchar_t has 4 in ELF programs)
++#else
++typedef uint16_t WCHAR;
++#endif
+ typedef WCHAR *NWPSTR, *LPWSTR, *PWSTR;
+ typedef unsigned char UCHAR, *PUCHAR;
+ 
+@@ -130,7 +134,7 @@
+ #endif /*STRICT*/
+ 
+ typedef char* LPSTR;
+-typedef const wchar_t* LPCWSTR;
++typedef const WCHAR* LPCWSTR;
+ 
+ typedef struct LUID {
+   DWORD LowPart;
+--- a/src/d3d11/d3d11_fence.cpp
++++ b/src/d3d11/d3d11_fence.cpp
+@@ -79,6 +79,7 @@
+ 
+     WCHAR buffer[MAX_PATH];
+     UNICODE_STRING name_str;
++#ifdef _WIN32   // f4: named shared objects exist only on Windows
+     if (lpName) {
+         DWORD session, len, name_len = wcslen(lpName);
+ 
+@@ -92,6 +93,7 @@
+         attr.ObjectName = &name_str;
+         attr.Attributes = OBJ_CASE_INSENSITIVE;
+     }
++#endif
+ 
+     D3DKMT_HANDLE local = m_fence->kmtLocal();
+     if (!D3DKMTShareObjects(1, &local, &attr, dwAccess, pHandle))
+--- a/src/d3d11/d3d11_resource.cpp
++++ b/src/d3d11/d3d11_resource.cpp
+@@ -307,6 +307,7 @@
+ 
+     WCHAR buffer[MAX_PATH];
+     UNICODE_STRING name_str;
++#ifdef _WIN32   // f4: named shared objects exist only on Windows
+     if (lpName) {
+         DWORD session, len, name_len = wcslen(lpName);
+ 
+@@ -320,6 +321,7 @@
+         attr.ObjectName = &name_str;
+         attr.Attributes = OBJ_CASE_INSENSITIVE;
+     }
++#endif
+ 
+     D3DKMT_HANDLE local = texture->GetImage()->storage()->kmtLocal();
+     auto keyedMutex = texture->GetImage()->getKeyedMutex();
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -9,6 +9,8 @@
+ #include <d3d11_composition_vert.h>
+ #include <d3d11_composition_frag.h>
+ 
++extern "C" { volatile uint64_t f4_wait_us, f4_gpu_idle_us, f4_cs_idle_us; }
++
+ namespace dxvk {
+ 
+   static uint16_t MapGammaControlPoint(float x) {
+@@ -552,10 +554,20 @@
+ 
+       // Blit the D3D back buffer onto the actual Vulkan
+       // swap chain and render the HUD if we have one.
++      // f4: enlarged by FSR 1 first; then it has the screen's size and is only copied
++      Rc<DxvkImageView> f4Source = cSwapImage;
++      VkRect2D f4Rect = cSrcRect;
++
++      if (Rc<DxvkImageView> f4Large = ctx->f4Fsr1Shown(cSwapImage, cBackBuffer->mipLevelExtent(0u))) {
++        VkExtent3D size = f4Large->mipLevelExtent(0u);
++        f4Source = std::move(f4Large);
++        f4Rect = { { 0, 0 }, { size.width, size.height } };
++      }
++
+       auto contextObjects = ctx->beginExternalRendering();
+ 
+       cBlitter->present(contextObjects, cHud, cClearColor,
+-        cBackBuffer, cDstRect, cSwapImage, cSrcRect);
++        cBackBuffer, cDstRect, f4Source, f4Rect);
+ 
+       // Submit current command list and present
+       ctx->endFrame();
+@@ -712,7 +724,16 @@
+ 
+   void D3D11SwapChain::SyncFrameLatency() {
+     // Wait for the sync event so that we respect the maximum frame latency
++    // f4: how long that takes, and how long the chip and DXVK's own thread had nothing to do, for the log (microseconds)
++    auto f4Begin = dxvk::high_resolution_clock::now();
+     m_frameLatencySignal->wait(m_frameId - GetActualFrameLatency());
++    f4_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(dxvk::high_resolution_clock::now() - f4Begin).count();
++
++    if (!(m_frameId % 30u)) {
++      DxvkStatCounters counters = m_device->getStatCounters();
++      f4_gpu_idle_us = counters.getCtr(DxvkStatCounter::GpuIdleTicks);
++      f4_cs_idle_us = counters.getCtr(DxvkStatCounter::CsIdleTicks);
++    }
+ 
+     m_frameLatencySignal->setCallback(m_frameId, [
+       cFrameLatencyEvent = m_frameLatencyEvent
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -1,4 +1,5 @@
+ #include "d3d11_device.h"
++#include "../util/util_env.h"
+ #include "d3d11_context_imm.h"
+ #include "d3d11_gdi.h"
+ #include "d3d11_texture.h"
+@@ -155,6 +156,17 @@
+         (m_desc.BindFlags & D3D11_BIND_RENDER_TARGET))
+       imageInfo.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+ 
++    // f4: NVK skips hidden surfaces (ZCULL) across render passes only with depth pictures that nothing but depth tests
++    // write. Copies into such a picture add the usage when they happen (DxvkContext::f4CopyInto).
++    static const bool f4Zcull = env::getEnvVar("F4_ZCULL") != "off";
++
++    if (f4Zcull && Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && vkImage == VK_NULL_HANDLE
++     && m_11on12.Resource == nullptr && (m_desc.BindFlags & D3D11_BIND_DEPTH_STENCIL)
++     && !(m_desc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET))
++     && m_desc.Usage == D3D11_USAGE_DEFAULT && !m_desc.CPUAccessFlags && m_desc.ArraySize == 1 && m_desc.MipLevels == 1
++     && !m_desc.MiscFlags && imageInfo.sampleCount == VK_SAMPLE_COUNT_1_BIT)
++      imageInfo.usage &= ~VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++
+     // Swap chain back buffers need to be shader readable
+     if (DxgiUsage & DXGI_USAGE_BACK_BUFFER) {
+       imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+--- a/src/dxgi/dxgi_main.cpp
++++ b/src/dxgi/dxgi_main.cpp
+@@ -3,7 +3,10 @@
+ 
+ namespace dxvk {
+   
++  // f4: one library with D3D11, whose log this uses
++#ifndef F4_LOG
+   Logger Logger::s_instance("dxgi.log");
++#endif
+   
+   HRESULT createDxgiFactory(UINT Flags, REFIID riid, void **ppFactory) {
+     try {
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -1,3 +1,4 @@
++#include <cstring>
+ #include <algorithm>
+ 
+ #include "dxvk_cmdlist.h"
+@@ -1059,6 +1060,9 @@
+   void DxvkCommandList::debugMarker(
+           DxvkCmdBuffer                 cmdBuffer,
+     const char*                         text) {
++    if (std::strncmp(text, "Draw", 4u) && std::strncmp(text, "Dispatch", 8u))
++      return;                // f4
++
+     if (m_checkpoints) {
+       auto cmdIndex = uint32_t(cmdBuffer);
+ 
+@@ -1084,7 +1088,10 @@
+     const char*                         text,
+           uint32_t                      count,
+           uint32_t                      instances) {
+-    debugMarker(cmdBuffer, str::format(text, " (", count, ", ", instances, ")").c_str());
++    if (m_f4Setup.empty())   // f4: only the effects are written down; texts for every step kept this thread busy
++      return;
++
++    debugMarker(cmdBuffer, str::format(text, " (", count, ", ", instances, ")", m_f4Setup).c_str());
+   }
+ 
+ 
+@@ -1092,6 +1099,8 @@
+           DxvkCmdBuffer                 cmdBuffer,
+     const char*                         text,
+           uint32_t                      count) {
++    return;                  // f4
++
+     debugMarker(cmdBuffer, str::format(text, " (", count, ")").c_str());
+   }
+ 
+@@ -1101,6 +1110,8 @@
+     const char*                         text,
+           uint32_t                      count,
+           uint32_t                      stride) {
++    return;                  // f4
++
+     debugMarker(cmdBuffer, str::format(text, " (", count, ", ", stride, ")").c_str());
+   }
+ 
+@@ -1108,6 +1119,8 @@
+   void DxvkCommandList::debugBarrier(
+           DxvkCmdBuffer                 cmdBuffer,
+     const VkDependencyInfo*             depInfo) {
++    return;                  // f4
++
+     VkMemoryBarrier2 barrier = {};
+ 
+     for (uint32_t i = 0u; i < depInfo->memoryBarrierCount; i++) {
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -825,6 +825,9 @@
+     }
+     
+     
++    bool f4Noting() const { return m_checkpoints != nullptr; }
++    void f4Setup(const char* text) { m_f4Setup = text; }
++
+     void cmdDraw(
+             uint32_t                vertexCount,
+             uint32_t                instanceCount,
+@@ -1465,6 +1468,8 @@
+ 
+     void resetCheckpoints();
+ 
++    std::string m_f4Setup;   // f4: the setup of the next draw, for the hang report
++
+     void debugMarker(
+             DxvkCmdBuffer                 cmdBuffer,
+       const char*                         text);
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -128,6 +128,8 @@
+ 
+ 
+   void DxvkContext::endFrame() {
++    f4TimesFrame();
++
+     this->endRenderPass(true);
+ 
+     m_renderPassIndex = 0u;
+@@ -823,6 +825,9 @@
+           uint32_t y,
+           uint32_t z) {
+     if (this->commitComputeState<false>()) {
++      if (unlikely(f4TimesOn()))
++        f4Time(str::format("compute ", m_state.cp.shaders.cs->debugName().substr(0u, 11u), " ", x, "x", y));
++
+       m_queryManager.beginQueries(m_cmd,
+         VK_QUERY_TYPE_PIPELINE_STATISTICS);
+       
+@@ -986,6 +991,66 @@
+   }
+ 
+ 
++  void DxvkContext::f4InitDepth(
++    const Rc<DxvkImage>&            image) {
++    VkImageSubresourceRange subresources = image->getAvailableSubresources();
++
++    constexpr VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
++    constexpr VkAccessFlags2 access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++
++    VkImageLayout layout = image->pickLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
++
++    DxvkImageViewKey viewInfo;
++    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    viewInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++    viewInfo.format = image->info().format;
++    viewInfo.aspects = subresources.aspectMask;
++    viewInfo.mipIndex = 0u;
++    viewInfo.mipCount = 1u;
++    viewInfo.layerIndex = 0u;
++    viewInfo.layerCount = 1u;
++
++    Rc<DxvkImageView> view = image->createView(viewInfo);
++
++    addImageInitTransition(*image, subresources, layout, stages, access);
++    flushImageLayoutTransitions(DxvkCmdBuffer::InitBuffer);
++
++    VkRenderingAttachmentInfo depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
++    depth.imageView = view->handle();
++    depth.imageLayout = layout;
++    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++    depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++    depth.clearValue.depthStencil.depth = 1.0f;
++
++    VkRenderingInfo rendering = { VK_STRUCTURE_TYPE_RENDERING_INFO };
++    rendering.renderArea.extent = { image->info().extent.width, image->info().extent.height };
++    rendering.layerCount = 1u;
++    rendering.pDepthAttachment = &depth;
++
++    if (subresources.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)
++      rendering.pStencilAttachment = &depth;
++
++    m_cmd->cmdBeginRendering(DxvkCmdBuffer::InitBuffer, &rendering);
++    m_cmd->cmdEndRendering(DxvkCmdBuffer::InitBuffer);
++
++    accessImage(DxvkCmdBuffer::InitBuffer, *image, subresources, layout, stages, access, DxvkAccessOp::None);
++    m_cmd->track(image, DxvkAccess::Write);
++  }
++
++
++  void DxvkContext::f4CopyInto(
++    const Rc<DxvkImage>&            image) {
++    if (likely(image->info().usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
++      return;
++
++    Logger::info(str::format("f4: something copies into depth picture ", image->info().extent.width, "x", image->info().extent.height, ": no ZCULL for it"));
++
++    DxvkImageUsageInfo usage = { };
++    usage.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    ensureImageCompatibility(image, usage);
++  }
++
++
+   void DxvkContext::initImage(
+     const Rc<DxvkImage>&            image,
+           VkImageLayout             initialLayout) {
+@@ -1001,7 +1066,9 @@
+       auto formatInfo = image->formatInfo();
+       auto bufferInfo = image->storage()->getBufferInfo();
+ 
+-      if (!formatInfo->flags.any(DxvkFormatFlag::BlockCompressed, DxvkFormatFlag::MultiPlane)) {
++      if ((subresources.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && !(image->info().usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
++        f4InitDepth(image);
++      } else if (!formatInfo->flags.any(DxvkFormatFlag::BlockCompressed, DxvkFormatFlag::MultiPlane)) {
+         // Clear commands can only happen on the graphics queue
+         VkImageLayout clearLayout = image->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+ 
+@@ -1556,6 +1623,7 @@
+     // Allocate new backing storage and relocate the image
+     DxvkImageUsageInfo usage = usageInfo;
+     usage.flags |= createFlags;
++    usage.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;   // f4: the old contents are copied into it
+ 
+     auto storage = image->allocateStorageWithUsage(usage, 0u);
+ 
+@@ -1569,11 +1637,143 @@
+   }
+ 
+ 
++  void DxvkContext::f4Experiment() {
++    // F4_FX=barrier: everything before is finished and made visible before each of these draws; F4_FX=small: they touch one pixel only; F4_FX=both.
++    // F4_FX_VS: the vertex shaders (eight digits each, commas). F4_SMALL=1: every draw touches one pixel only: what is left of the time is geometry
++    static const std::string mode = env::getEnvVar("F4_FX"), small = env::getEnvVar("F4_SMALL");
++    static const std::string vs = env::getEnvVar("F4_FX_VS").empty() ? std::string("580947c4,6aaa1a18") : env::getEnvVar("F4_FX_VS");
++    static const bool any = !mode.empty() || !small.empty(), barrier = mode == "barrier" || mode == "both", one = mode == "small" || mode == "both";
++
++    if (likely(!any))
++      return;
++
++    const void* now = m_state.gp.shaders.vs.ptr();
++
++    if (now != m_f4VsLast) {
++      m_f4VsLast = now;
++      auto e = m_f4VsKnown.find(now);
++
++      if (e == m_f4VsKnown.end()) {
++        std::string name = now ? m_state.gp.shaders.vs->debugName() : std::string();
++        e = m_f4VsKnown.insert({ now, name.size() >= 11u && vs.find(name.substr(3u, 8u)) != std::string::npos }).first;
++      }
++
++      m_f4VsHit = e->second;
++    }
++
++    bool tiny = !small.empty() || (one && m_f4VsHit);
++
++    if (tiny != m_f4Small) {
++      m_f4Small = tiny;
++      m_flags.set(DxvkContextFlag::GpDirtyViewport);
++    }
++
++    if (barrier && m_f4VsHit) {
++      endCurrentPass(true);
++      accessMemory(DxvkCmdBuffer::ExecBuffer,
++        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
++        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
++      flushBarriers();
++    }
++  }
++
++
++  void DxvkContext::f4DescribeDraw(uint32_t count, uint32_t first, int32_t vertexOffset, bool indexed) {
++    // f4: for the hang report: everything about a draw that could upset the graphics chip. Blended draws only (the effects), the others are thousands
++    const auto& st = m_state.gp.state;
++    const auto& b = st.omBlend[0];
++
++    if (!b.blendEnable()) {
++      m_cmd->f4Setup("");
++      return;
++    }
++
++    const auto& vp = m_state.vp.viewports[0];
++    const auto& sc = m_state.vp.scissorRects[0];
++    const auto& vb = m_state.vi.vertexBuffers[0];
++    const auto& ib = m_state.vi.indexBuffer;
++    uint32_t top = 0u, head[4] = { };
++
++    // (the highest index is not looked for any more: reading the chip's memory is slow)
++    if (vb.defined() && vb.length() >= 16u) {
++      if (auto* p = vb.mapPtr(0u))
++        std::memcpy(head, p, sizeof(head));
++    }
++
++    char text[330];
++    std::snprintf(text, sizeof(text),
++      " first %u+%d top %u ib %llx/%llx vb %llx/%llx step %u [%x %x %x %x] rt %d/%d ds %d ro %x blend %d,%d,%d;%d,%d,%d mask %x topo %d vp %g,%g %gx%g z %g..%g sc %d,%d %ux%u bias %g,%g,%g cull %x lib %d",
++      first, vertexOffset, top,
++      (unsigned long long)(ib.defined() ? ib.getSliceInfo().offset : 0u), (unsigned long long)ib.length(),
++      (unsigned long long)(vb.defined() ? vb.getSliceInfo().offset : 0u), (unsigned long long)vb.length(),
++      m_state.vi.vertexStrides[0], head[0], head[1], head[2], head[3],
++      int(st.rt.getColorFormat(0)), int(st.rt.getColorFormat(1)), int(st.rt.getDepthStencilFormat()), uint32_t(st.rt.getDepthStencilReadOnlyAspects()),
++      int(b.srcColorBlendFactor()), int(b.dstColorBlendFactor()), int(b.colorBlendOp()),
++      int(b.srcAlphaBlendFactor()), int(b.dstAlphaBlendFactor()), int(b.alphaBlendOp()), uint32_t(b.colorWriteMask()),
++      int(st.ia.primitiveTopology()), vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth,
++      sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height,
++      m_state.dyn.depthBias.depthBiasConstant, m_state.dyn.depthBias.depthBiasSlope, m_state.dyn.depthBias.depthBiasClamp,
++      uint32_t(m_state.dyn.cullMode), int(m_flags.test(DxvkContextFlag::GpIndependentSets)));
++    m_f4Text = " [vs.";                                        // the shaders' names go into the same line
++    m_f4Text += m_state.gp.shaders.vs ? m_state.gp.shaders.vs->debugName().substr(3u, 8u) : std::string("none");
++    m_f4Text += "] [fs.";
++    m_f4Text += m_state.gp.shaders.fs ? m_state.gp.shaders.fs->debugName().substr(3u, 8u) : std::string("none");
++    m_f4Text += "]";
++    m_f4Text += text;
++    m_cmd->f4Setup(m_f4Text.c_str());
++
++    static const bool say = !env::getEnvVar("F4_FX_LOG").empty();
++
++    if (say)
++      Logger::err(str::format("FX ", m_state.gp.shaders.vs->debugName().substr(3u, 8u), " ", m_state.gp.shaders.fs ? m_state.gp.shaders.fs->debugName().substr(3u, 8u) : std::string("none"), " n ", count, text));
++  }
++
++
+   template<bool Indexed, typename T>
+   void DxvkContext::drawGeneric(
+           uint32_t                  count,
+     const T*                        draws) {
++    f4Experiment();
++
++    if (unlikely(f4TimesOn()))
++      f4TimeTargets();
++
++    if (uint32_t f4Step = f4FsrStep(); unlikely(f4Step) && !m_f4Inside) {
++      static const bool f4One = env::getEnvVar("F4_FSR") == "1a";
++
++      if (f4One) {   // the game's draw first, then FSR 1 over the part it wrote
++        const auto& cb = m_uniformBuffers[2u];
++        auto* p = cb.defined() ? reinterpret_cast<const float*>(cb.mapPtr(0u)) : nullptr;
++        float rx = p ? p[2] : 1.0f, ry = p ? p[3] : 1.0f;
++        Rc<DxvkImageView> f4Target = m_state.om.renderTargets.color[1].view;
++        m_f4Inside = true;
++        this->drawGeneric<Indexed>(count, draws);
++        m_f4Inside = false;
++
++        if (f4Target && rx > 0.3f && rx < 0.99f) {
++          VkExtent3D full = f4Target->mipLevelExtent(0u);
++          DxvkImageViewKey key = f4Target->info();
++          key.usage = VK_IMAGE_USAGE_SAMPLED_BIT; key.layout = VK_IMAGE_LAYOUT_UNDEFINED; key.packedSwizzle = 0u;
++          f4Fsr1(f4Target->image()->createView(key), { uint32_t(full.width * rx + 0.01f), uint32_t(full.height * ry + 0.01f) }, { full.width, full.height }, f4Target);
++        }
++
++        return;
++      }
++
++      if (f4FsrDraw(f4Step))
++        return;
++    }
++
+     if (this->commitGraphicsState<Indexed, false>()) {
++      static const bool f4Say = !env::getEnvVar("F4_FX_LOG").empty();
++
++      if (unlikely(m_cmd->f4Noting() || f4Say)) {
++        if constexpr (Indexed)
++          f4DescribeDraw(draws->indexCount, draws->firstIndex, draws->vertexOffset, true);
++        else
++          f4DescribeDraw(draws->vertexCount, draws->firstVertex, 0, false);
++      }
++
+       if (count == 1u) {
+         // Most common case, just emit a single draw
+         if constexpr (Indexed) {
+@@ -2749,7 +2949,8 @@
+     // they are writeable and can't use Vulkan transfer queues. Stencil
+     // data is interleaved and needs to be decoded manually anyway.
+     bool useFb = !formatsAreBufferCopyCompatible(image->info().format, format)
+-              || image->info().sampleCount != VK_SAMPLE_COUNT_1_BIT;
++              || image->info().sampleCount != VK_SAMPLE_COUNT_1_BIT
++              || !(image->info().usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+ 
+     if (useFb)
+       uploadImageFb(image, source, sourceOffset, subresourceAlignment, format);
+@@ -3470,6 +3671,8 @@
+     const Rc<DxvkImageView>&    srcView,
+     const VkOffset3D*           srcOffsets,
+           VkFilter              filter) {
++    f4CopyInto(dstView->image());
++
+     // Prepare the two images for transfer ops if necessary
+     auto dstLayout = dstView->image()->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+     auto srcLayout = srcView->image()->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+@@ -3618,6 +3821,8 @@
+           VkDeviceSize          bufferOffset,
+           VkDeviceSize          bufferRowAlignment,
+           VkDeviceSize          bufferSliceAlignment) {
++    f4CopyInto(image);
++
+     VkDeviceSize dataSize = imageSubresource.layerCount * util::computeImageDataSize(
+       image->info().format, imageExtent, imageSubresource.aspectMask);
+ 
+@@ -4372,6 +4577,8 @@
+           VkImageSubresourceLayers srcSubresource,
+           VkOffset3D            srcOffset,
+           VkExtent3D            extent) {
++    f4CopyInto(dstImage);
++
+     auto dstSubresourceRange = vk::makeSubresourceRange(dstSubresource);
+     auto srcSubresourceRange = vk::makeSubresourceRange(srcSubresource);
+ 
+@@ -5462,6 +5669,8 @@
+     const Rc<DxvkImage>&            dstImage,
+     const Rc<DxvkImage>&            srcImage,
+     const VkImageResolve&           region) {
++    f4CopyInto(dstImage);
++
+     auto dstSubresourceRange = vk::makeSubresourceRange(region.dstSubresource);
+     auto srcSubresourceRange = vk::makeSubresourceRange(region.srcSubresource);
+ 
+@@ -6759,6 +6968,17 @@
+       this->unbindComputePipeline();
+ 
+     auto newPipeline = lookupGraphicsPipeline(m_state.gp.shaders);
++
++    // f4: F4_SKIP_VS=<start of a vertex shader's checksum>: what it draws is left out, as if the shader were missing
++    static const std::string f4Skip = env::getEnvVar("F4_SKIP_VS");
++
++    if (unlikely(!f4Skip.empty()) && m_state.gp.shaders.vs) {
++      std::string name = m_state.gp.shaders.vs->debugName();   // "vs." and the checksum; the list holds eight digits of each, with commas
++
++      if (name.size() >= 11u && f4Skip.find(name.substr(3u, 8u)) != std::string::npos)
++        newPipeline = nullptr;
++    }
++
+     m_state.gp.pipeline = newPipeline;
+ 
+     if (unlikely(!newPipeline)) {
+@@ -7966,6 +8186,11 @@
+       }
+ 
+       m_cmd->cmdSetViewport(m_state.vp.viewportCount, m_state.vp.viewports.data());
++      if (unlikely(m_f4Small)) {
++        for (auto& r : clampedScissors)
++          r.extent = { std::min(r.extent.width, 1u), std::min(r.extent.height, 1u) };
++      }
++
+       m_cmd->cmdSetScissor(m_state.vp.viewportCount, clampedScissors.data());
+     }
+ 
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <unordered_map>
++
+ #include "dxvk_barrier.h"
+ #include "dxvk_bind_mask.h"
+ #include "dxvk_cmdlist.h"
+@@ -13,6 +15,11 @@
+ 
+ namespace dxvk {
+ 
++  struct F4Fsr3;
++  struct F4Times;
++  struct F4Fsr1;
++
++
+   /**
+    * \brief DXVK context
+    * 
+@@ -831,6 +838,9 @@
+     void initBuffer(
+       const Rc<DxvkBuffer>&           buffer);
+ 
++    // f4: the finished picture, enlarged to the screen by FSR 1; null: not switched on, or nothing to enlarge
++    Rc<DxvkImageView> f4Fsr1Shown(const Rc<DxvkImageView>& src, VkExtent3D to);
++
+     /**
+      * \brief Initializes an image
+      * 
+@@ -918,6 +928,10 @@
+      * \param [in] usageInfo Usage info to add
+      * \returns \c true if the image can support the given usage
+      */
++    /// f4: depth pictures without TRANSFER_DST: first contents, and the usage once a copy needs it
++    void f4InitDepth(const Rc<DxvkImage>& image);
++    void f4CopyInto(const Rc<DxvkImage>& image);
++
+     bool ensureImageCompatibility(
+       const Rc<DxvkImage>&            image,
+       const DxvkImageUsageInfo&       usageInfo);
+@@ -1521,6 +1535,36 @@
+       const Rc<DxvkBuffer>&       buffer,
+             VkDeviceSize          offset);
+ 
++    // f4: FSR 3 (dxvk_f4_fsr3.cpp)
++    // f4: times on the graphics chip (dxvk_f4_times.cpp)
++    F4Times* m_f4Times = nullptr;
++    bool f4TimesOn();
++    void f4Time(const std::string& label);
++    void f4TimeTargets();
++    void f4TimesFrame();
++
++    F4Fsr1* m_f4Fsr1 = nullptr;                                // f4: FSR 1 (dxvk_f4_fsr1.cpp)
++    bool m_f4Inside = false;
++    // f4: experiments (F4_FX, F4_SMALL): what is done differently for the draws with certain vertex shaders, or for all
++    bool m_f4Small = false;
++    std::string m_f4Text;
++    const void* m_f4VsLast = nullptr;
++    bool m_f4VsHit = false;
++    std::unordered_map<const void*, bool> m_f4VsKnown;
++    void f4Experiment();
++    Rc<DxvkImageView> f4Fsr1(const Rc<DxvkImageView>& src, VkExtent2D from, VkExtent2D to, const Rc<DxvkImageView>& target);
++
++    F4Fsr3* m_f4Fsr = nullptr;
++    const void* m_f4FsLast = nullptr;
++    uint32_t m_f4FsStep = 0u;
++    std::unordered_map<const void*, uint32_t> m_f4FsKind;
++    uint32_t f4FsrStep();                                      // 1: the game's anti-aliasing, 0: anything else
++    bool f4FsrDraw(uint32_t step);                             // true: the draw is replaced
++    void f4FsrCreate(VkExtent2D render, VkExtent2D upscale);
++    void f4FsrRun(const Rc<DxvkImageView>& color, const Rc<DxvkImageView>& target, float fullW, float fullH);
++
++    void f4DescribeDraw(uint32_t count, uint32_t first, int32_t vertexOffset, bool indexed);
++
+     template<bool Indexed, typename T>
+     void drawGeneric(
+             uint32_t              count,
+--- a/src/dxvk/dxvk_descriptor_worker.cpp
++++ b/src/dxvk/dxvk_descriptor_worker.cpp
+@@ -10,7 +10,7 @@
+     m_consumeFence  (new sync::Fence()),
+     m_writeBufferDescriptorsFn(getWriteBufferDescriptorFn()) {
+     if (m_device->canUseDescriptorHeap() || m_device->canUseDescriptorBuffer())
+-      m_thread = std::thread([this] { runWorker(); });
++      m_thread = dxvk::thread([this] { runWorker(); });
+   }
+ 
+ 
+--- a/src/dxvk/dxvk_descriptor_worker.h
++++ b/src/dxvk/dxvk_descriptor_worker.h
+@@ -145,7 +145,7 @@
+     std::array<Block, BlockCount> m_blocks = { };
+     size_t                        m_blockIndex = 0u;
+ 
+-    std::thread m_thread;
++    dxvk::thread m_thread;
+ 
+     Block* getBlock() {
+       return &m_blocks[m_blockIndex];
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -947,6 +947,7 @@
+       ENABLE_FEATURE(vk12, timelineSemaphore, true),
+       ENABLE_FEATURE(vk12, uniformBufferStandardLayout, true),
+       ENABLE_FEATURE(vk12, vulkanMemoryModel, true),
++      ENABLE_FEATURE(vk12, vulkanMemoryModelDeviceScope, false),
+ 
+       ENABLE_FEATURE(vk13, inlineUniformBlock, true),
+       ENABLE_FEATURE(vk13, computeFullSubgroups, true),
+--- a/src/dxvk/dxvk_f4_fsr1.cpp
++++ b/src/dxvk/dxvk_f4_fsr1.cpp
+@@ -0,0 +1,193 @@
++// f4: AMD's FSR 1 (MIT licence; shaders by port/tools/fsr3.py): EASU enlarges the finished picture along its edges, RCAS sharpens it. No history, no motion. F4_FSR1=1: the whole picture before it is shown
++// (d3d11_swapchain.cpp), when the screen is larger. F4_FSR=1a: the world only, after the game's anti-aliasing draw, in full-size pictures (for tests with recordings; menus stay at the full size).
++#include <cmath>
++#include <cstring>
++
++#include "dxvk_context.h"
++#include "dxvk_device.h"
++
++#include "../util/util_env.h"
++
++#include <f4_fsr3_easu.h>
++#include <f4_fsr3_rcas1.h>
++
++namespace dxvk {
++
++  struct F4Fsr1 {
++    struct Push { uint32_t con[4][4]; uint32_t size[2], point, linear; };
++    static_assert(sizeof(Push) == 80);
++
++    bool ready = false, failed = false;
++    const DxvkPipelineLayout* layout = nullptr;
++    VkPipeline easu = VK_NULL_HANDLE, rcas = VK_NULL_HANDLE;
++    Rc<DxvkSampler> point, linear;
++    Rc<DxvkImage> middle, last;                                // enlarged; sharpened
++    float stops = 0.2f;
++  };
++
++
++  static Rc<DxvkImageView> f4View(const Rc<DxvkImage>& image, VkFormat format, VkImageUsageFlags usage) {
++    DxvkImageViewKey key = { };
++    key.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    key.format = format;
++    key.usage = usage;
++    key.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
++    key.mipCount = 1u;
++    key.layerCount = 1u;
++
++    if (usage == VK_IMAGE_USAGE_STORAGE_BIT)
++      key.layout = VK_IMAGE_LAYOUT_GENERAL;
++
++    return image->createView(key);
++  }
++
++
++  Rc<DxvkImageView> DxvkContext::f4Fsr1(const Rc<DxvkImageView>& src, VkExtent2D from, VkExtent2D to, const Rc<DxvkImageView>& target) {
++    if (!m_f4Fsr1)
++      m_f4Fsr1 = new F4Fsr1();
++
++    F4Fsr1& f = *m_f4Fsr1;
++    VkFormat format = src->info().format;
++
++    if (f.failed || from.width >= to.width || from.height >= to.height)
++      return nullptr;
++
++    if (lookupFormatInfo(format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb)
++     || !(m_device->adapter()->getFormatFeatures(format).optimal & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) {
++      Logger::err(str::format("F4 FSR 1: not used, format ", format));
++      f.failed = true;
++      return nullptr;
++    }
++
++    endCurrentPass(true);
++    invalidateState();
++
++    if (!f.ready) {
++      std::array<DxvkDescriptorSetLayoutBinding, 2> bindings = {{
++        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++      }};
++
++      f.layout = m_device->createBuiltInPipelineLayout(DxvkPipelineLayoutFlag::UsesSamplerHeap,
++        VK_SHADER_STAGE_COMPUTE_BIT, sizeof(F4Fsr1::Push), bindings.size(), bindings.data());
++
++      util::DxvkBuiltInShaderStage stage;
++      stage.code = f4_fsr3_easu; stage.size = sizeof(f4_fsr3_easu);
++      f.easu = m_device->createBuiltInComputePipeline(f.layout, stage);
++      stage.code = f4_fsr3_rcas1; stage.size = sizeof(f4_fsr3_rcas1);
++      f.rcas = m_device->createBuiltInComputePipeline(f.layout, stage);
++
++      DxvkSamplerKey sampler = { };
++      sampler.setAddressModes(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
++      sampler.setUsePixelCoordinates(false);
++      sampler.setFilter(VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++      f.point = m_device->createSampler(sampler);
++      sampler.setFilter(VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++      f.linear = m_device->createSampler(sampler);
++
++      std::string s = env::getEnvVar("F4_FSR1_SHARP");         // stops: 0 sharpest, 2 hardly any
++      if (!s.empty()) f.stops = std::clamp(float(std::atof(s.c_str())), 0.0f, 4.0f);
++      f.ready = true;
++      Logger::info(str::format("F4 FSR 1: ", from.width, "x", from.height, " -> ", to.width, "x", to.height, ", sharpness ", f.stops, " stops, ", format));
++    }
++
++    auto make = [&] (Rc<DxvkImage>& image) {
++      if (image && image->info().extent.width == to.width && image->info().extent.height == to.height && image->info().format == format)
++        return;
++
++      DxvkImageCreateInfo info = { };
++      info.format = format;
++      info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
++      info.extent = { to.width, to.height, 1u };
++      info.numLayers = 1u;
++      info.mipLevels = 1u;
++      info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++      info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
++      info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++      info.layout = VK_IMAGE_LAYOUT_GENERAL;
++      info.colorSpace = src->image()->info().colorSpace;
++      info.debugName = "F4 FSR 1";
++      image = m_device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      initImage(image, VK_IMAGE_LAYOUT_UNDEFINED);
++    };
++
++    make(f.middle);
++
++    Rc<DxvkImage> end;
++
++    if (target) {
++      DxvkImageUsageInfo usage;
++      usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
++
++      if (!ensureImageCompatibility(target->image(), usage)) {
++        f.failed = true;
++        return nullptr;
++      }
++
++      end = target->image();
++    } else {
++      make(f.last);
++      end = f.last;
++    }
++
++    VkExtent3D full = src->mipLevelExtent(0u);
++    F4Fsr1::Push push = { };
++    push.size[0] = to.width; push.size[1] = to.height;
++    push.point = f.point->getDescriptor().samplerIndex;
++    push.linear = f.linear->getDescriptor().samplerIndex;
++
++    // ffxFsrPopulateEasuConstants
++    float rx = 1.0f / float(full.width), ry = 1.0f / float(full.height), sx = float(from.width) / float(to.width), sy = float(from.height) / float(to.height);
++    float con[4][4] = { { sx, sy, 0.5f * sx - 0.5f, 0.5f * sy - 0.5f }, { rx, ry, rx, -ry }, { -rx, 2.0f * ry, rx, 2.0f * ry }, { 0.0f, 4.0f * ry, 0.0f, 0.0f } };
++    std::memcpy(push.con, con, sizeof(con));
++
++    auto run = [&] (const char* name, VkPipeline pipeline, const Rc<DxvkImageView>& in, const Rc<DxvkImageView>& out) {
++      if (unlikely(f4TimesOn()))
++        f4Time(name);
++
++      std::array<DxvkResourceAccess, 2> access = {{
++        { *in, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false },
++        { *out, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, false },
++      }};
++
++      syncResources(DxvkCmdBuffer::ExecBuffer, access.size(), access.data());
++
++      std::array<DxvkDescriptorWrite, 2> writes = { };
++      writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; writes[0].descriptor = in->getDescriptor();
++      writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; writes[1].descriptor = out->getDescriptor();
++
++      m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
++      m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, f.layout, writes.size(), writes.data(), sizeof(push), &push);
++      m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, (to.width + 7u) / 8u, (to.height + 7u) / 8u, 1u);
++    };
++
++    run("FSR 1 enlarge", f.easu, src, f4View(f.middle, format, VK_IMAGE_USAGE_STORAGE_BIT));
++
++    float sharp = std::exp2(-f.stops);
++    std::memset(push.con, 0, sizeof(push.con));
++    std::memcpy(&push.con[0][0], &sharp, sizeof(sharp));
++    run("FSR 1 sharpen", f.rcas, f4View(f.middle, format, VK_IMAGE_USAGE_SAMPLED_BIT), f4View(end, format, VK_IMAGE_USAGE_STORAGE_BIT));
++
++    m_cmd->track(f.point);
++    m_cmd->track(f.linear);
++
++    Rc<DxvkImageView> result = f4View(end, format, VK_IMAGE_USAGE_SAMPLED_BIT);
++
++    // the swap chain's own draw reads it without asking for a barrier
++    std::array<DxvkResourceAccess, 1> read = {{ { *result, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false } }};
++    syncResources(DxvkCmdBuffer::ExecBuffer, read.size(), read.data());
++    return result;
++  }
++
++
++  Rc<DxvkImageView> DxvkContext::f4Fsr1Shown(const Rc<DxvkImageView>& src, VkExtent3D to) {
++    static const bool on = env::getEnvVar("F4_FSR1") == "1";
++
++    if (!on)
++      return nullptr;
++
++    VkExtent3D from = src->mipLevelExtent(0u);
++    return f4Fsr1(src, { from.width, from.height }, { to.width, to.height }, nullptr);
++  }
++
++}
+--- a/src/dxvk/dxvk_f4_fsr3.cpp
++++ b/src/dxvk/dxvk_f4_fsr3.cpp
+@@ -0,0 +1,483 @@
++// f4: AMD's FSR 3.1.4 upscaler (MIT licence; shaders made by port/tools/fsr3.py) in the place of the game's anti-aliasing draw (pixel shaders 6e0ca579, f38085af). F4_FSR=1 switches it on.
++// That draw is the last one of the world: it reads colour, motion and depth, all in the upper left part of full-size pictures (f4_draw_scale), and writes the finished picture (its second
++// target), again only that part: the PC game never enlarges it. FSR writes the whole target. Order, pictures and constants follow sdk/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp.
++#include <chrono>
++#include <cmath>
++#include <cstring>
++
++#include "dxvk_context.h"
++#include "dxvk_device.h"
++
++#include "../util/util_env.h"
++
++#include <f4_fsr3_prepare_inputs.h>
++#include <f4_fsr3_luma_pyramid.h>
++#include <f4_fsr3_shading_change_pyramid.h>
++#include <f4_fsr3_shading_change.h>
++#include <f4_fsr3_prepare_reactivity.h>
++#include <f4_fsr3_luma_instability.h>
++#include <f4_fsr3_accumulate.h>
++#include <f4_fsr3_rcas.h>
++
++extern "C" unsigned char f4_image[] __attribute__((weak));
++extern "C" { int f4_fsr_failed = 0, f4_fsr_count = 0; }          // for the app: FSR can't be used; pictures made with it
++
++namespace dxvk {
++
++  constexpr uint32_t F4PixelStage = 0u;                     // D3D11ShaderResourceMapping: 16 constant buffers and 128 pictures a stage
++  constexpr uint32_t F4PsCbv = F4PixelStage * 16u, F4PsSrv = F4PixelStage * 128u;
++
++  struct F4FsrConstants {
++    int32_t render[2], prevRender[2], upscale[2], prevUpscale[2], maxRender[2], maxUpscale[2];
++    float deviceToView[4], jitter[2], prevJitter[2], motionScale[2], downscale[2], motionJitter[2], tanHalfFov, jitterPhases;
++    float deltaTime, deltaPreExposure, viewToMeters, frameIndex, velocityFactor, reactivenessScale, shadingChangeScale, accumulationAdded, minDisocclusion;
++  };
++
++  static_assert(offsetof(F4FsrConstants, deviceToView) == 48 && offsetof(F4FsrConstants, deltaTime) == 112);
++
++  // internal pictures; Pair: two of them that change places every picture
++  enum F4FsrImage : uint32_t {
++    Accum0, Accum1, Luma0, Luma1, Upscaled0, Upscaled1, History0, History1,
++    Fp16, ShadingChange, NewLocks, SpdMips, FarMip1, Atomic, Reactive, FrameInfo, Zero, ZeroRg, DilDepth, DilMotion, Recon, ImageCount,
++    // what a step names: resolved per picture
++    AccumPrev, AccumCur, LumaPrev, LumaCur, UpPrev, UpCur, HistPrev, HistCur, InColor, InDepth, InMotion, Out,
++  };
++
++  struct F4FsrBind { char kind; uint32_t image; };             // s: read, u: written, m: the six levels of the pyramid, c/p/r: constants (main, pyramid, sharpening)
++
++  struct F4FsrPass { const uint32_t* code; size_t size; std::vector<F4FsrBind> binds; };
++
++  static const std::vector<F4FsrPass>& f4FsrPasses() {
++    static const std::vector<F4FsrPass> passes = {
++      { f4_fsr3_prepare_inputs, sizeof(f4_fsr3_prepare_inputs), {{'s',InMotion},{'s',InDepth},{'s',InColor},{'u',DilMotion},{'u',DilDepth},{'u',Recon},{'u',Fp16},{'u',LumaCur},{'c',0}} },
++      { f4_fsr3_luma_pyramid, sizeof(f4_fsr3_luma_pyramid), {{'s',LumaCur},{'s',Fp16},{'u',Atomic},{'u',FrameInfo},{'m',SpdMips},{'u',FarMip1},{'c',0},{'p',0}} },
++      { f4_fsr3_shading_change_pyramid, sizeof(f4_fsr3_shading_change_pyramid), {{'s',LumaCur},{'s',LumaPrev},{'s',DilMotion},{'s',ZeroRg},{'u',Atomic},{'m',SpdMips},{'c',0},{'p',0}} },
++      { f4_fsr3_shading_change, sizeof(f4_fsr3_shading_change), {{'s',SpdMips},{'u',ShadingChange},{'c',0}} },
++      { f4_fsr3_prepare_reactivity, sizeof(f4_fsr3_prepare_reactivity), {{'s',Recon},{'s',DilMotion},{'s',DilDepth},{'s',Zero},{'s',Zero},{'s',AccumPrev},{'s',ShadingChange},{'s',LumaCur},{'s',ZeroRg},{'u',Reactive},{'u',NewLocks},{'u',AccumCur},{'c',0}} },
++      { f4_fsr3_luma_instability, sizeof(f4_fsr3_luma_instability), {{'s',ZeroRg},{'s',Reactive},{'s',DilMotion},{'s',FrameInfo},{'s',HistPrev},{'s',FarMip1},{'s',LumaCur},{'u',HistCur},{'u',Fp16},{'c',0}} },
++      { f4_fsr3_accumulate, sizeof(f4_fsr3_accumulate), {{'s',ZeroRg},{'s',Reactive},{'s',DilMotion},{'s',UpPrev},{'s',Zero},{'s',FarMip1},{'s',LumaCur},{'s',Fp16},{'s',InColor},{'u',UpCur},{'u',Out},{'u',NewLocks},{'c',0}} },
++      { f4_fsr3_rcas, sizeof(f4_fsr3_rcas), {{'s',ZeroRg},{'s',UpCur},{'u',Out},{'c',0},{'r',0}} },
++    };
++    return passes;
++  }
++
++  struct F4Fsr3 {
++    // what the anti-aliasing draw reads
++    Rc<DxvkImageView> depth, motion;
++    float jitter[2] = { }, ratio[2] = { };
++    bool failed = false;
++
++    VkExtent2D render = { }, upscale = { };
++    std::array<Rc<DxvkImage>, ImageCount> image;
++    std::array<Rc<DxvkImageView>, ImageCount> srv, uav;
++    std::array<Rc<DxvkImageView>, 6> mips;
++    std::array<const DxvkPipelineLayout*, 8> layout = { };
++    std::array<VkPipeline, 8> pipeline = { };
++    Rc<DxvkSampler> point, linear;
++    Rc<DxvkBuffer> constants;
++    F4FsrConstants c = { };
++    uint32_t turn = 0u, slot = 0u;
++    bool reset = true;
++    std::chrono::steady_clock::time_point last;
++  };
++
++  constexpr VkDeviceSize F4SlotSize = 1024u;
++  constexpr uint32_t F4SlotCount = 16u;
++
++  static float f4FsrSharpness() {
++    std::string s = env::getEnvVar("F4_FSR_SHARP");            // 0 .. 1
++    return s.empty() ? 0.5f : std::clamp(float(std::atof(s.c_str())), 0.0f, 1.0f);
++  }
++
++
++  uint32_t DxvkContext::f4FsrStep() {
++    static const std::string how = env::getEnvVar("F4_FSR");
++    static const bool on = how == "1" || how == "1a";
++
++    if (likely(!on))
++      return 0u;
++
++    const void* fs = m_state.gp.shaders.fs.ptr();
++
++    if (fs != m_f4FsLast) {
++      m_f4FsLast = fs;
++      auto entry = m_f4FsKind.find(fs);
++
++      if (entry == m_f4FsKind.end()) {
++        std::string name = fs ? m_state.gp.shaders.fs->debugName() : std::string();
++        uint32_t kind = 0u;
++
++        if (name.size() >= 11u) {
++          name = name.substr(3u, 8u);
++          kind = name == "6e0ca579" || name == "f38085af" ? 1u : 0u;
++        }
++
++        entry = m_f4FsKind.insert({ fs, kind }).first;
++        if (env::getEnvVar("F4_FSR_LOG") == "1") Logger::err(str::format("F4 FSR 3: first seen: ", fs ? m_state.gp.shaders.fs->debugName() : std::string("-"), " kind ", kind));
++      }
++
++      m_f4FsStep = entry->second;
++    }
++
++    return m_f4FsStep;
++  }
++
++
++  bool DxvkContext::f4FsrDraw(uint32_t step) {
++    if (!m_f4Fsr)
++      m_f4Fsr = new F4Fsr3();
++
++    F4Fsr3& f = *m_f4Fsr;
++
++    if (f.failed)
++      return false;
++
++    const auto& cb = m_uniformBuffers[F4PsCbv + 2u];
++    f.motion = m_resources[F4PsSrv + 2u].imageView;
++    f.depth = m_resources[F4PsSrv + 3u].imageView;
++    const float* p = cb.defined() && cb.length() >= 32u ? reinterpret_cast<const float*>(cb.mapPtr(0u)) : nullptr;
++
++    if (!f.motion || !f.depth || !p || !(p[2] > 0.3f && p[2] <= 1.0f && p[3] > 0.3f && p[3] <= 1.0f)) {
++      f.reset = true;
++      return false;
++    }
++
++    f.ratio[0] = p[2]; f.ratio[1] = p[3];
++    f.jitter[0] = p[4]; f.jitter[1] = p[5];                    // half of the shift in clip space: parts of the picture
++
++    Rc<DxvkImageView> color = m_resources[F4PsSrv].imageView;
++    Rc<DxvkImageView> target = m_state.om.renderTargets.color[1].view;
++    const char* why = nullptr;
++
++    if (!color || !target)
++      why = "no colour or target";
++    else if (lookupFormatInfo(target->info().format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb) || lookupFormatInfo(color->info().format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb))
++      why = "sRGB formats";
++    else if (!(m_device->adapter()->getFormatFeatures(target->info().format).optimal & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
++      why = "the target's format can't be written by a compute step";
++
++    if (!why) {
++      DxvkImageUsageInfo usage;
++      usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
++      usage.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++      usage.access = VK_ACCESS_SHADER_WRITE_BIT;
++
++      if (!ensureImageCompatibility(target->image(), usage))
++        why = "the target can't be made writable";
++    }
++
++    if (why) {
++      Logger::err(str::format("F4 FSR 3: not used: ", why, color ? str::format(", colour ", color->info().format) : "", target ? str::format(", target ", target->info().format) : ""));
++      f.failed = true;
++      f4_fsr_failed = 1;
++      return false;
++    }
++
++    VkExtent3D full = color->mipLevelExtent(0u), out = target->mipLevelExtent(0u);
++    VkExtent2D render = { uint32_t(float(full.width) * f.ratio[0] + 0.01f), uint32_t(float(full.height) * f.ratio[1] + 0.01f) };
++
++    if (render.width >= out.width || render.height >= out.height) {
++      f.reset = true;                                          // drawn at the full size: nothing to enlarge
++      return false;
++    }
++
++    endCurrentPass(true);
++    invalidateState();
++
++    if (f.render.width != render.width || f.render.height != render.height || f.upscale.width != out.width || f.upscale.height != out.height)
++      f4FsrCreate(render, { out.width, out.height });
++
++    f4FsrRun(color, target, float(full.width), float(full.height));
++    f4_fsr_count += 1;
++    return true;
++  }
++
++
++  void DxvkContext::f4FsrCreate(VkExtent2D render, VkExtent2D upscale) {
++    F4Fsr3& f = *m_f4Fsr;
++    f4_fsr_count |= 1;                                         // the app notes that it begins
++    f.render = render; f.upscale = upscale; f.reset = true;
++    VkExtent2D half = { render.width / 2u, render.height / 2u };
++
++    struct Info { VkFormat format; VkExtent2D size; bool mips; };
++    std::array<Info, ImageCount> infos = { };
++    infos[Accum0] = infos[Accum1] = { VK_FORMAT_R8_UNORM, render };
++    infos[Luma0] = infos[Luma1] = infos[Fp16] = { VK_FORMAT_R16_SFLOAT, render };
++    infos[Upscaled0] = infos[Upscaled1] = { VK_FORMAT_R16G16B16A16_SFLOAT, upscale };
++    infos[History0] = infos[History1] = { VK_FORMAT_R16G16B16A16_SFLOAT, render };
++    infos[ShadingChange] = { VK_FORMAT_R8_UNORM, half };
++    infos[NewLocks] = { VK_FORMAT_R8_UNORM, upscale };
++    infos[SpdMips] = { VK_FORMAT_R16G16_SFLOAT, half, true };
++    infos[FarMip1] = { VK_FORMAT_R16_SFLOAT, half };
++    infos[Atomic] = { VK_FORMAT_R32_UINT, { 1u, 1u } };
++    infos[Reactive] = { VK_FORMAT_R8G8B8A8_UNORM, render };
++    infos[FrameInfo] = { VK_FORMAT_R32G32B32A32_SFLOAT, { 1u, 1u } };
++    infos[Zero] = { VK_FORMAT_R8_UNORM, { 1u, 1u } };
++    infos[ZeroRg] = { VK_FORMAT_R32G32_SFLOAT, { 1u, 1u } };
++    infos[DilDepth] = { VK_FORMAT_R32_SFLOAT, render };
++    infos[DilMotion] = { VK_FORMAT_R16G16_SFLOAT, render };
++    infos[Recon] = { VK_FORMAT_R32_UINT, render };
++
++    for (uint32_t i = 0u; i < ImageCount; i++) {
++      DxvkImageCreateInfo info = { };
++      info.format = infos[i].format;
++      info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
++      info.extent = { infos[i].size.width, infos[i].size.height, 1u };
++      info.numLayers = 1u;
++      info.mipLevels = infos[i].mips ? uint32_t(std::floor(std::log2(float(std::max(half.width, half.height))))) + 1u : 1u;
++      info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++      info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
++      info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++      info.layout = VK_IMAGE_LAYOUT_GENERAL;
++      info.debugName = "F4 FSR 3";
++      f.image[i] = m_device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      initImage(f.image[i], VK_IMAGE_LAYOUT_UNDEFINED);        // cleared to zero
++
++      DxvkImageViewKey key = { };
++      key.viewType = VK_IMAGE_VIEW_TYPE_2D;
++      key.format = info.format;
++      key.layout = VK_IMAGE_LAYOUT_GENERAL;
++      key.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
++      key.mipCount = info.mipLevels;
++      key.layerCount = 1u;
++      key.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++      f.srv[i] = f.image[i]->createView(key);
++      key.usage = VK_IMAGE_USAGE_STORAGE_BIT;
++      key.mipCount = 1u;
++      f.uav[i] = f.image[i]->createView(key);
++
++      for (uint32_t m = 0u; infos[i].mips && m < f.mips.size(); m++) {
++        key.mipIndex = std::min(m, info.mipLevels - 1u);
++        f.mips[m] = f.image[i]->createView(key);
++      }
++    }
++
++    if (f.constants)
++      return;
++
++    DxvkBufferCreateInfo info = { };
++    info.size = F4SlotSize * F4SlotCount;
++    info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
++    info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++    info.access = VK_ACCESS_UNIFORM_READ_BIT;
++    info.debugName = "F4 FSR 3 constants";
++    f.constants = m_device->createBuffer(info, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++
++    DxvkSamplerKey sampler = { };
++    sampler.setAddressModes(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
++    sampler.setLodRange(0.0f, 16.0f, 0.0f);
++    sampler.setUsePixelCoordinates(false);
++    sampler.setFilter(VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++    f.point = m_device->createSampler(sampler);
++    sampler.setFilter(VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++    f.linear = m_device->createSampler(sampler);
++
++    const auto& passes = f4FsrPasses();
++
++    for (uint32_t p = 0u; p < passes.size(); p++) {
++      std::vector<DxvkDescriptorSetLayoutBinding> bindings;
++
++      for (const auto& b : passes[p].binds) {
++        VkDescriptorType type = b.kind == 's' ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : b.kind == 'u' || b.kind == 'm' ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++
++        for (uint32_t i = 0u; i < (b.kind == 'm' ? 6u : 1u); i++)
++          bindings.emplace_back(type, 1u, VK_SHADER_STAGE_COMPUTE_BIT);
++      }
++
++      f.layout[p] = m_device->createBuiltInPipelineLayout(DxvkPipelineLayoutFlag::UsesSamplerHeap,
++        VK_SHADER_STAGE_COMPUTE_BIT, 2u * sizeof(uint32_t), bindings.size(), bindings.data());
++
++      util::DxvkBuiltInShaderStage stage;
++      stage.code = passes[p].code;
++      stage.size = passes[p].size;
++      f.pipeline[p] = m_device->createBuiltInComputePipeline(f.layout[p], stage);
++    }
++
++    Logger::info(str::format("F4 FSR 3: ", render.width, "x", render.height, " -> ", upscale.width, "x", upscale.height, ", sharpness ", f4FsrSharpness()));
++  }
++
++
++  void DxvkContext::f4FsrRun(const Rc<DxvkImageView>& color, const Rc<DxvkImageView>& target, float fullW, float fullH) {
++    F4Fsr3& f = *m_f4Fsr;
++    F4FsrConstants& c = f.c;
++
++    DxvkImageViewKey outKey = target->info();
++    outKey.usage = VK_IMAGE_USAGE_STORAGE_BIT;
++    outKey.layout = VK_IMAGE_LAYOUT_GENERAL;
++    outKey.packedSwizzle = 0u;
++    Rc<DxvkImageView> out = target->image()->createView(outKey);
++
++    // the world's camera (NiCamera, 146723238): its frustum at 160: left, right, top, bottom, near, far. The projection in the graphics state is the menu's by now
++    float m00 = 0.0f, m11 = 0.0f, m22 = 0.0f, m32 = 0.0f;
++
++    if (f4_image) {
++      const unsigned char* camera; std::memcpy(&camera, f4_image + 0x6723238, sizeof(camera));
++
++      if (camera) {
++        float v[6]; std::memcpy(v, camera + 0x160, sizeof(v));
++
++        if (v[1] > v[0] && v[2] > v[3] && v[4] > 0.0f && v[5] > v[4] * 2.0f) {
++          m00 = 2.0f / (v[1] - v[0]); m11 = 2.0f / (v[2] - v[3]);
++          m22 = v[5] / (v[5] - v[4]); m32 = -v[4] * m22;
++        }
++      }
++    }
++
++    if (!(m00 > 0.2f && m00 < 20.0f && m11 > 0.2f && m11 < 20.0f && m22 >= 1.0f && m22 < 1.2f && m32 < -0.1f && m32 > -1000.0f)) {
++      m00 = 1.1918f; m11 = m00 * 16.0f / 9.0f;                 // 80 degrees, 15 .. 353840
++      m22 = 353840.0f / (353840.0f - 15.0f); m32 = -15.0f * m22;
++    }
++
++    if (c.frameIndex == 0.0f || f.reset)
++      Logger::info(str::format("F4 FSR 3: camera ", m00, " ", m11, " ", m22, " ", m32, ", shift ", f.jitter[0] * fullW, " ", -f.jitter[1] * fullH, ", colour ", color->info().format, ", motion ", f.motion->info().format, ", depth ", f.depth->info().format, ", target ", target->info().format));
++
++    auto now = std::chrono::steady_clock::now();
++    float dt = std::chrono::duration<float>(now - f.last).count();
++    f.last = now;
++    bool reset = std::exchange(f.reset, false) || dt > 1.0f;
++
++    c.prevJitter[0] = c.jitter[0]; c.prevJitter[1] = c.jitter[1];
++    c.jitter[0] = f.jitter[0] * fullW;                         // the game's shift is made for the full size and enlarged by it for the smaller one
++    c.jitter[1] = -f.jitter[1] * fullH;
++    for (uint32_t i = 0u; i < 2u; i++) {
++      c.prevRender[i] = reset ? int32_t(i ? f.render.height : f.render.width) : c.render[i];
++      c.prevUpscale[i] = reset ? int32_t(i ? f.upscale.height : f.upscale.width) : c.upscale[i];
++      c.render[i] = c.maxRender[i] = int32_t(i ? f.render.height : f.render.width);
++      c.upscale[i] = c.maxUpscale[i] = int32_t(i ? f.upscale.height : f.upscale.width);
++      c.downscale[i] = float(c.render[i]) / float(c.upscale[i]);
++      c.motionScale[i] = 1.0f;                                 // the game's motion is in parts of the picture, from here to where it was
++    }
++    if (env::getEnvVar("F4_FSR_LOG") == "1")
++      Logger::err(str::format("F4 FSR 3: shift in points: ", c.jitter[0], " ", c.jitter[1], " before ", c.prevJitter[0], " ", c.prevJitter[1]));
++
++    static const std::string signs = env::getEnvVar("F4_FSR_SIGNS");   // for tests: shift x, y, motion: + or - or 0
++
++    for (uint32_t i = 0u; i < signs.size() && i < 3u; i++) {
++      float k = signs[i] == '-' ? -1.0f : signs[i] == '0' ? 0.0f : 1.0f;
++      if (i < 2u) c.jitter[i] *= k; else { c.motionScale[0] *= k; c.motionScale[1] *= k; }
++    }
++
++    c.deviceToView[0] = m22; c.deviceToView[1] = m32; c.deviceToView[2] = 1.0f / m00; c.deviceToView[3] = 1.0f / m11;
++    c.tanHalfFov = 1.0f / m00;
++    c.jitterPhases = 8.0f;
++    c.deltaTime = std::clamp(dt, 0.0f, 1.0f);
++    c.deltaPreExposure = 1.0f;
++    c.viewToMeters = 0.01428f;
++    c.frameIndex = reset ? 0.0f : c.frameIndex + 1.0f;
++    c.velocityFactor = c.reactivenessScale = c.shadingChangeScale = 1.0f;
++    c.accumulationAdded = 1.0f / 3.0f;
++    c.minDisocclusion = -1.0f / 3.0f;
++
++    uint32_t groupsX = (f.render.width - 1u) / 64u + 1u, groupsY = (f.render.height - 1u) / 64u + 1u;
++    uint32_t pyramid[6] = { uint32_t(std::min(std::floor(std::log2(float(std::max(f.render.width, f.render.height)))), 12.0f)), groupsX * groupsY, 0u, 0u, f.render.width, f.render.height };
++    float sharp = std::exp2(-(-2.0f * f4FsrSharpness() + 2.0f));
++    uint32_t sharpen[4] = { };
++    std::memcpy(&sharpen[0], &sharp, sizeof(sharp));           // the packed halves (second word) are for the 16-bit variant only
++
++    f.slot = (f.slot + 1u) % F4SlotCount;
++    VkDeviceSize base = f.slot * F4SlotSize;
++    std::memcpy(f.constants->mapPtr(base), &c, sizeof(c));
++    std::memcpy(f.constants->mapPtr(base + 256u), pyramid, sizeof(pyramid));
++    std::memcpy(f.constants->mapPtr(base + 512u), sharpen, sizeof(sharpen));
++
++    f.turn ^= 1u;
++    uint32_t t = f.turn;
++
++    auto pick = [t] (uint32_t i) -> uint32_t {
++      switch (i) {
++        case AccumPrev: return Accum0 + (t ^ 1u);     case AccumCur: return Accum0 + t;
++        case LumaPrev:  return Luma0 + (t ^ 1u);      case LumaCur:  return Luma0 + t;
++        case UpPrev:    return Upscaled0 + (t ^ 1u);  case UpCur:    return Upscaled0 + t;
++        case HistPrev:  return History0 + (t ^ 1u);   case HistCur:  return History0 + t;
++        default:        return i;
++      }
++    };
++
++    // cleared before each picture, some only at a new start
++    struct Clear { uint32_t image; VkClearColorValue value; bool always; };
++    std::array<Clear, 7> clears = { };
++    clears[0] = { Recon, { }, true }; clears[0].value.uint32[0] = 0x3f800000u;   // the depth 1.0, far away
++    clears[1] = { Atomic, { }, true };
++    clears[2] = { pick(AccumPrev), { }, false };
++    clears[3] = { SpdMips, { }, false };
++    clears[4] = { FrameInfo, { }, false }; clears[4].value.float32[0] = -1.0f; clears[4].value.float32[1] = 1.0f;
++    clears[5] = { pick(UpPrev), { }, false };
++    clears[6] = { pick(HistPrev), { }, false };
++
++    small_vector<DxvkResourceAccess, 16u> batch;
++
++    for (const auto& k : clears) {
++      if (k.always || reset)
++        batch.emplace_back(*f.srv[k.image], VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
++    }
++
++    syncResources(DxvkCmdBuffer::ExecBuffer, batch.size(), batch.data());
++
++    for (const auto& k : clears) {
++      if (k.always || reset) {
++        VkImageSubresourceRange range = f.srv[k.image]->imageSubresources();
++        m_cmd->cmdClearColorImage(DxvkCmdBuffer::ExecBuffer, f.image[k.image]->handle(), VK_IMAGE_LAYOUT_GENERAL, &k.value, 1u, &range);
++      }
++    }
++
++    uint32_t push[2] = { f.point->getDescriptor().samplerIndex, f.linear->getDescriptor().samplerIndex };
++    const uint32_t srcX = (f.render.width + 7u) / 8u, srcY = (f.render.height + 7u) / 8u;
++    const uint32_t groups[8][2] = {
++      { srcX, srcY }, { groupsX, groupsY }, { groupsX, groupsY }, { (f.render.width / 2u + 7u) / 8u, (f.render.height / 2u + 7u) / 8u },
++      { srcX, srcY }, { srcX, srcY }, { (f.upscale.width + 7u) / 8u, (f.upscale.height + 7u) / 8u }, { (f.upscale.width + 15u) / 16u, (f.upscale.height + 15u) / 16u } };
++
++    const auto& passes = f4FsrPasses();
++
++    for (uint32_t p = 0u; p < passes.size(); p++) {
++      small_vector<DxvkDescriptorWrite, 16u> writes;
++      small_vector<DxvkResourceAccess, 16u> access;
++
++      for (const auto& b : passes[p].binds) {
++        DxvkDescriptorWrite w = { };
++
++        if (b.kind == 'c' || b.kind == 'p' || b.kind == 'r') {
++          VkDeviceSize at = b.kind == 'c' ? 0u : b.kind == 'p' ? 256u : 512u;
++          w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++          w.buffer = f.constants->getSliceInfo(base + at, b.kind == 'c' ? align(sizeof(c), 16u) : b.kind == 'p' ? 32u : 16u);
++          writes.push_back(w);
++        } else if (b.kind == 'm') {
++          for (const auto& m : f.mips) {
++            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++            w.descriptor = m->getDescriptor();
++            writes.push_back(w);
++          }
++
++          access.emplace_back(*f.srv[SpdMips], VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT, false);
++        } else {
++          bool write = b.kind == 'u';
++          Rc<DxvkImageView> view = b.image == InColor ? color : b.image == InDepth ? f.depth : b.image == InMotion ? f.motion : b.image == Out ? out
++            : write ? f.uav[pick(b.image)] : f.srv[pick(b.image)];
++          w.descriptorType = write ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++          w.descriptor = view->getDescriptor();
++          writes.push_back(w);
++
++          if (b.image == Zero && access.size() && passes[p].binds[4].image == Zero && &b == &passes[p].binds[4])
++            continue;                                          // the same picture twice in one step
++
++          access.emplace_back(*view, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++            write ? VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT : VK_ACCESS_2_SHADER_READ_BIT, false);
++        }
++      }
++
++      if (unlikely(f4TimesOn())) {
++        static const char* const names[8] = { "FSR 1 prepare inputs", "FSR 2 luma pyramid", "FSR 3 shading change pyramid", "FSR 4 shading change", "FSR 5 reactivity", "FSR 6 luma instability", "FSR 7 accumulate", "FSR 8 sharpen" };
++        f4Time(names[p]);
++      }
++
++      syncResources(DxvkCmdBuffer::ExecBuffer, access.size(), access.data());
++      m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, f.pipeline[p]);
++      m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, f.layout[p], writes.size(), writes.data(), sizeof(push), push);
++      m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, groups[p][0], groups[p][1], 1u);
++    }
++
++    m_cmd->track(f.constants, DxvkAccess::Read);
++    m_cmd->track(f.point);
++    m_cmd->track(f.linear);
++  }
++
++}
+--- a/src/dxvk/dxvk_f4_times.cpp
++++ b/src/dxvk/dxvk_f4_times.cpp
+@@ -0,0 +1,143 @@
++// f4: what the graphics chip's time goes to. F4_TIMES=<pictures>,<seconds between two measurements>[,<pictures to wait before reading>]: a time stamp at every change of the render targets, every compute step and every step of FSR; the average of
++// the measured pictures goes to the log, the dearest stages first. A stage: size, formats and the first pixel shader drawn into it.
++#include <chrono>
++#include <map>
++
++#include "dxvk_context.h"
++#include "dxvk_device.h"
++
++#include "../util/util_env.h"
++
++extern "C" { volatile unsigned f4_frame_tick = 0u; }           // the player of recordings (test/gfx/replay.cpp) has no swap chain: it counts here, after waiting for the chip
++
++namespace dxvk {
++
++  struct F4Times {
++    struct Stamp { std::string label; Rc<DxvkQuery> query; };
++    uint32_t want = 0u, left = 0u, taken = 0u, wait = 60u;
++    float every = 30.0f;
++    bool on = false;
++    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
++    std::vector<Stamp> stamps;
++    const void* target[2] = { };
++  };
++
++
++  bool DxvkContext::f4TimesOn() {
++    if (unlikely(!m_f4Times)) {
++      m_f4Times = new F4Times();
++      std::string s = env::getEnvVar("F4_TIMES");
++
++      if (!s.empty())
++        std::sscanf(s.c_str(), "%u,%f,%u", &m_f4Times->want, &m_f4Times->every, &m_f4Times->wait);
++    }
++
++    static unsigned tick = 0u;
++
++    if (unlikely(tick != f4_frame_tick)) {
++      tick = f4_frame_tick;
++      f4TimesFrame();
++    }
++
++    return m_f4Times->on;
++  }
++
++
++  void DxvkContext::f4Time(const std::string& label) {
++    Rc<DxvkQuery> query = m_device->createGpuQuery(VK_QUERY_TYPE_TIMESTAMP, 0u, 0u);
++    writeTimestamp(query);
++    m_f4Times->stamps.push_back({ label, std::move(query) });
++  }
++
++
++  void DxvkContext::f4TimeTargets() {
++    const auto& rt = m_state.om.renderTargets;
++    const void* a = rt.color[0].view.ptr();
++    const void* b = rt.depth.view.ptr();
++
++    if (a == m_f4Times->target[0] && b == m_f4Times->target[1])
++      return;
++
++    m_f4Times->target[0] = a;
++    m_f4Times->target[1] = b;
++
++    const auto& view = a ? rt.color[0].view : rt.depth.view;
++    std::string label = "nothing";
++
++    if (view) {
++      VkExtent3D size = view->mipLevelExtent(0u);
++      float w = m_state.vp.viewports[0].width, h = std::abs(m_state.vp.viewports[0].height);
++      label = str::format(uint32_t(w), "x", uint32_t(h), " of ", size.width, "x", size.height, a ? " colour " : " depth only ", int(view->info().format), a && b ? " + depth" : "");
++    }
++
++    std::string fs = m_state.gp.shaders.fs ? m_state.gp.shaders.fs->debugName() : std::string("fs.none");
++    f4Time(str::format(label, " ", fs.substr(0u, 11u)));
++  }
++
++
++  void DxvkContext::f4TimesFrame() {
++    if (!m_f4Times)
++      f4TimesOn();
++
++    F4Times& t = *m_f4Times;
++
++    if (!t.want)
++      return;
++
++    auto now = std::chrono::steady_clock::now();
++
++    if (t.on) {
++      f4Time("rest: menu, showing");
++      t.target[0] = t.target[1] = nullptr;
++
++      if (!--t.left) {
++        t.on = false;
++        t.last = now;
++        t.taken = t.wait;                                         // read when the chip is surely done with them
++      }
++    } else if (t.taken) {
++      if (--t.taken)
++        return;
++
++      struct Sum { double ms = 0.0; uint32_t n = 0u; };
++      std::map<std::string, Sum> sums;
++      double period = double(m_device->properties().core.properties.limits.timestampPeriod) / 1000000.0, all = 0.0;
++      uint64_t before = 0u;
++      uint32_t bad = 0u;
++
++      for (size_t i = 0u; i < t.stamps.size(); i++) {          // a stage lasts until the next stamp
++        DxvkQueryData data = { };
++        uint64_t at = t.stamps[i].query->getData(data) == DxvkGpuQueryStatus::Available ? data.timestamp.time : 0u;
++
++        if (!at)
++          bad++;
++
++        if (i && at && before && at >= before) {
++          auto& s = sums[t.stamps[i - 1u].label];
++          s.ms += double(at - before) * period; s.n++;
++          all += double(at - before) * period;
++        }
++
++        before = at;
++      }
++
++      std::vector<std::pair<std::string, Sum>> list(sums.begin(), sums.end());
++      std::sort(list.begin(), list.end(), [] (const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
++      double n = std::max(1u, t.want - 1u);
++      Logger::err(str::format("F4 TIMES: ", all / n, " ms a picture on the graphics chip, ", list.size(), " stages, ", bad, " stamps missing"));
++
++      for (size_t i = 0u; i < list.size() && i < 26u; i++) {
++        char line[200];
++        std::snprintf(line, sizeof(line), "F4 TIMES: %6.2f ms  %4.1f %%  %5.1f x  %s", list[i].second.ms / n, 100.0 * list[i].second.ms / std::max(all, 0.001), list[i].second.n / n, list[i].first.c_str());
++        Logger::err(line);
++      }
++
++      t.stamps.clear();
++      t.last = now;
++    } else if (std::chrono::duration<float>(now - t.last).count() >= t.every) {
++      t.on = true;
++      t.left = t.want;
++    }
++  }
++
++}
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -1084,6 +1084,13 @@
+       m_fsOut = m_shaders.fs ? m_shaders.fs->metadata().outputs.computeMask() : 0u;
+ 
+     m_specConstantMask = computeSpecConstantMask();
++
++    static const std::string f4Pipe = env::getEnvVar("F4_PIPE"), f4Set = env::getEnvVar("F4_FX_VS");
++
++    if (f4Pipe == "base" && m_shaders.vs) {
++      std::string name = m_shaders.vs->debugName();
++      m_f4Base = name.size() >= 11u && (f4Set.empty() ? std::string("580947c4,6aaa1a18") : f4Set).find(name.substr(3u, 8u)) != std::string::npos;
++    }
+   }
+   
+   
+@@ -1135,6 +1142,14 @@
+       }
+     }
+ 
++    // f4: F4_PIPE=base: for certain vertex shaders (F4_FX_VS) the quickly linked pipeline stays, the optimized one is never used
++    if (unlikely(m_f4Base)) {
++      DxvkGraphicsPipelineHandle base = instance->getBaseHandle();
++
++      if (base.handle)
++        return base;
++    }
++
+     return instance->getHandle();
+   }
+ 
+@@ -1863,7 +1878,7 @@
+     for (const auto& shader : shaders) {
+       if (shader) {
+         std::string shaderName = shader->debugName();
+-        size_t len = std::min(shaderName.size(), size_t(10));
++        size_t len = std::min(shaderName.size(), size_t(11));
+         name << "[" << shaderName.substr(0, len) << "] ";
+       }
+     }
+--- a/src/dxvk/dxvk_graphics.h
++++ b/src/dxvk/dxvk_graphics.h
+@@ -398,6 +398,15 @@
+     std::atomic<VkBool32>         isCompiling = { VK_FALSE };
+     DxvkAttachmentMask            attachments = { };
+ 
++    // f4: the quickly linked variant, or nothing
++    DxvkGraphicsPipelineHandle getBaseHandle() const {
++      DxvkGraphicsPipelineHandle result;
++      result.handle = baseHandle.load();
++      result.type = DxvkGraphicsPipelineType::BasePipeline;
++      result.attachments = attachments;
++      return result;
++    }
++
+     DxvkGraphicsPipelineHandle getHandle() const {
+       // Find a pipeline handle to use. If no optimized pipeline has
+       // been compiled yet, use the slower base pipeline instead.
+@@ -648,6 +657,7 @@
+     uint32_t m_fsOut = 0;
+ 
+     uint32_t m_specConstantMask = 0;
++    bool m_f4Base = false;                                     // f4: F4_PIPE=base
+ 
+     std::string m_debugName;
+ 
+--- a/src/dxvk/dxvk_hang.cpp
++++ b/src/dxvk/dxvk_hang.cpp
+@@ -5,9 +5,20 @@
+ #include "dxvk_device.h"
+ 
+ #include "../util/util_file.h"
++#include "../util/util_env.h"
++
++// f4: the driver of the Switch has this function (its events use the same code) but does not offer VK_AMD_buffer_marker. Our copy of its library
++// (out/ouncevk) makes the name visible; graphics queue only, the other one is a copy channel.
++extern "C" void nvk_CmdWriteBufferMarker2AMD(VkCommandBuffer, VkPipelineStageFlags2, VkBuffer, VkDeviceSize, uint32_t);
+ 
+ namespace dxvk {
+ 
++  static void f4Marker(const DxvkDeviceQueue& queue, VkCommandBuffer cmd, VkPipelineStageFlagBits stage, const DxvkResourceBufferInfo& to, uint32_t value) {
++    if (queue.queueFamily == 0u && to.buffer)
++      nvk_CmdWriteBufferMarker2AMD(cmd, VkPipelineStageFlags2(stage), to.buffer, to.offset, value);
++  }
++
++
+   DxvkCheckpointBuffer::DxvkCheckpointBuffer(DxvkDevice* device)
+   : m_device(device) {
+     if (m_device->debugFlags().test(DxvkDebugFlag::Hang))
+@@ -40,29 +51,31 @@
+     size_t len = std::min(std::strlen(text), entry.info.size() - 1u);
+     std::memcpy(entry.info.data(), text, len);
+ 
++    // f4: thousands of notes a picture cost the chip time: only blended draws (they carry their setup, " vb ") and compute steps are noted by it
++    entry.marked = std::strstr(text, " vb ") || !std::strncmp(text, "Dispatch", 8u);
++
+     auto vk = m_device->vkd();
+ 
+     if (m_device->features().nvDeviceDiagnosticCheckpoints) {
+       // Need to record the 'end' marker for the previous command.
+       uintptr_t marker = uintptr_t(prev);
+       vk->vkCmdSetCheckpointNV(cmd, reinterpret_cast<void*>(marker));
+-    } else if (m_device->features().amdBufferMarker) {
++    } else if (true) {
+       // Record both the 'end' marker for the previous command as
+       // well as the 'start' marker for the new one on the AMD path.
+       auto prevMarkers = getMarkerBuffer(queue, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+       auto nextMarkers = getMarkerBuffer(queue, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+ 
+-      if (prev >= 0) {
+-        vk->vkCmdWriteBufferMarkerAMD(cmd,
+-          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+-          prevMarkers.buffer, prevMarkers.offset,
++      if (prev >= 0 && m_checkpoints.at(prev).marked) {
++        f4Marker(queue, cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++          prevMarkers,
+           uint32_t(prev));
+       }
+ 
+-      vk->vkCmdWriteBufferMarkerAMD(cmd,
+-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+-        nextMarkers.buffer, nextMarkers.offset,
+-        uint32_t(index));
++      if (entry.marked)
++        f4Marker(queue, cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++          nextMarkers,
++          uint32_t(index));
+     }
+ 
+     return index;
+@@ -87,14 +100,14 @@
+ 
+       uintptr_t marker = uintptr_t(prev);
+       vk->vkCmdSetCheckpointNV(cmd, reinterpret_cast<void*>(marker));
+-    } else if (m_device->features().amdBufferMarker) {
++    } else if (true) {
+       // Record last end marker into command buffer
+       auto prevMarkers = getMarkerBuffer(queue, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+ 
+-      vk->vkCmdWriteBufferMarkerAMD(cmd,
+-        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+-        prevMarkers.buffer, prevMarkers.offset,
+-        uint32_t(prev));
++      if (m_checkpoints.at(prev).marked)
++        f4Marker(queue, cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++          prevMarkers,
++          uint32_t(prev));
+     }
+   }
+ 
+@@ -134,12 +147,14 @@
+         if (hangTop != hangBottom)
+           logHangCommands(q, hangTop, hangBottom);
+       }
+-    } else if (m_device->features().amdBufferMarker) {
++    } else if (true) {
+       for (const auto& q : m_markerQueues) {
+         auto* hangTop = reinterpret_cast<int32_t*>(getMarkerBuffer(q, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT).mapPtr);
+         auto* hangBottom = reinterpret_cast<int32_t*>(getMarkerBuffer(q, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT).mapPtr);
+ 
+-        if (*hangTop != *hangBottom)
++        // f4: said in any case; a fault can be noticed after the chip has gone past it
++        Logger::err(str::format("Markers of queue ", q.queueFamily, ": begun ", *hangTop, ", ended ", *hangBottom));
++        if (q.queueFamily == 0u && *hangTop >= 0 && *hangBottom >= 0)
+           logHangCommands(q, *hangTop, *hangBottom);
+       }
+     } else {
+@@ -148,6 +163,8 @@
+ 
+     if (m_device->features().khrDeviceFault.deviceFaultVendorBinary)
+       dumpDeviceFaultInfo();
++
++    Logger::err("DXVK: end of the hang report");
+   }
+ 
+ 
+@@ -238,6 +255,13 @@
+     Logger::err(str::format("Last command started:   ", lastBegun));
+ 
+     if (listComplete.first == listBegun.first) {
++      f4Suspects(listComplete, lastComplete, lastBegun);
++    } else {
++      f4Suspects(listComplete, lastComplete, -1);
++      f4Suspects(listBegun, -1, lastBegun);
++    }
++
++    if (listComplete.first == listBegun.first) {
+       logHangCommandSequence(listComplete, lastBegun, lastComplete);
+     } else {
+       logHangCommandSequence(listComplete, -1, lastComplete);
+@@ -247,26 +271,73 @@
+   }
+ 
+ 
++  void DxvkCheckpointBuffer::f4Suspects(
++    const std::pair<int32_t, int32_t>& list,
++          int32_t                 from,
++          int32_t                 to) {
++    // f4: the draws after the last step that ended, up to the last one that began. The app reads these lines at its next start and leaves the effects
++    // among them out (F4_EFFECT_VS: vertex shaders that only the effect shader uses). Anything else is only named: without it the world has holes.
++    static const std::string effects = env::getEnvVar("F4_EFFECT_VS");
++    std::string shaders;
++    bool inside = from < 0;
++    size_t n = 0u;
++
++    for (int32_t index = list.first; index >= 0 && n <= NumCheckpoints; index = m_checkpoints.at(index).next, n++) {
++      std::string text = m_checkpoints.at(index).info.data();
++
++      size_t at = text.find("[vs.");                             // the names are in the draw's own line
++
++      if (at != std::string::npos)
++        shaders = text.substr(at, 28u) + " ";
++
++      if (inside && text.compare(0u, 4u, "Draw") == 0 && shaders.size() >= 12u) {
++        std::string vs = shaders.substr(4u, 8u);
++        bool effect = effects.find(vs) != std::string::npos;
++        Logger::err(str::format(effect ? "F4 EFFECT TO LEAVE OUT: " : "F4 suspect, not an effect: ", vs, "  ", shaders, text));
++      }
++
++      if (index == from)
++        inside = true;
++
++      if (index == to || index == list.second)
++        break;
++    }
++  }
++
++
+   void DxvkCheckpointBuffer::logHangCommandSequence(
+     const std::pair<int32_t, int32_t>& list,
+           int32_t                 lastBegun,
+           int32_t                 lastComplete) {
+-    int32_t index = list.first;
++    // f4: only what lies around the fault: 150 steps before the last one that ended, 12 after the last one that began. The whole list has
++    // thousands of lines, and every line is written to the card.
++    std::vector<int32_t> steps;
++    size_t from = ~size_t(0), to = 0u;
++
++    for (int32_t index = list.first; index >= 0; index = m_checkpoints.at(index).next) {
++      if (index == lastComplete || index == lastBegun) {
++        from = std::min(from, steps.size());
++        to = std::max(to, steps.size());
++      }
++
++      steps.push_back(index);
+ 
+-    while (index >= 0) {
+-      const auto& entry = m_checkpoints.at(index);
+-      Logger::err(str::format(std::setw(6), index, ": ", entry.info.data()));
++      if (index == list.second || steps.size() > NumCheckpoints)
++        break;
++    }
++
++    if (from == ~size_t(0))
++      from = 0u;
++
++    for (size_t i = from > 150u ? from - 150u : 0u; i < steps.size() && i <= to + 12u; i++) {
++      int32_t index = steps[i];
++      Logger::err(str::format(std::setw(6), index, ": ", m_checkpoints.at(index).info.data()));
+ 
+       if (index == lastComplete)
+         Logger::err("!!! Potential hang region BEGIN !!!");
+ 
+       if (index == lastBegun)
+         Logger::err("!!! Potential hang region END !!!");
+-
+-      if (index == list.second)
+-        break;
+-
+-      index = entry.next;
+     }
+   }
+ 
+--- a/src/dxvk/dxvk_hang.h
++++ b/src/dxvk/dxvk_hang.h
+@@ -20,7 +20,8 @@
+     int32_t prev = -1;
+     int32_t next = -1;
+ 
+-    std::array<char, 120> info = {};
++    std::array<char, 400> info = {};
++    bool marked = false;                                       // f4: the chip notes its begin and end; the others are only in the list
+   };
+ 
+ 
+@@ -28,8 +29,8 @@
+    * \brief Checkpoint buffer for
+    */
+   class DxvkCheckpointBuffer {
+-    // Allocate ring buffer of 256k entries, should suffice
+-    static constexpr size_t NumCheckpoints = 1u << 18u;
++    // f4: 64k longer entries (26 MB); a picture has a few thousand steps
++    static constexpr size_t NumCheckpoints = 1u << 16u;
+   public:
+ 
+     DxvkCheckpointBuffer(DxvkDevice* device);
+@@ -74,6 +75,9 @@
+ 
+   private:
+ 
++    // f4: names the effects among the steps that had not ended
++    void f4Suspects(const std::pair<int32_t, int32_t>& list, int32_t from, int32_t to);
++
+     struct Marker {
+       int32_t top;
+       int32_t bottom;
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -3,6 +3,14 @@
+ #include "dxvk_device.h"
+ #include "dxvk_pipemanager.h"
+ 
++#ifdef __SWITCH__
++extern "C" {
++#include <switch/types.h>
++#include <switch/result.h>
++#include <switch/kernel/svc.h>
++}
++#endif
++
+ namespace dxvk {
+   
+   DxvkPipelineWorkers::DxvkPipelineWorkers(
+@@ -115,6 +123,9 @@
+           priority = DxvkPipelinePriority::Low;
+ 
+         auto& worker = m_workers.emplace_back([this, priority] {
++#ifdef __SWITCH__
++          svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3b);   // f4: below everything of the game
++#endif
+           runWorker(priority);
+         });
+         
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -3,6 +3,8 @@
+ #include "dxvk_device.h"
+ #include "dxvk_presenter.h"
+ 
++#include "../util/util_env.h"
++
+ #include "../util/util_sleep.h"
+ 
+ #include "../wsi/wsi_window.h"
+@@ -1012,6 +1014,9 @@
+     // Set up feature support for present wait / id, and launch sync thread as necessary
+     m_hasPresentId = presentId2Caps.presentId2Supported || m_device->features().khrPresentId.presentId;
+     m_hasPresentWait = presentWait2Caps.presentWait2Supported || m_device->features().khrPresentWait.presentWait;
++#if defined(DXVK_WSI_F4) && !defined(__SWITCH__)
++    m_hasPresentWait = false;   // f4: Mesa's headless swap chains (the tests on the PC) crash in it; the Switch's driver does not offer it
++#endif
+ 
+     // Only support incremental present if the surface isn't transformed. Spec says
+     // that present rects are defined with respect to the current surface transform,
+@@ -1332,6 +1337,11 @@
+     if (caps.currentExtent.width != std::numeric_limits<uint32_t>::max())
+       return caps.currentExtent;
+ 
++#if defined(DXVK_WSI_F4) && !defined(__SWITCH__)
++    if (!env::getEnvVar("F4_SCREEN").empty())                  // tests on the PC: the size of the Switch's screen
++      return { 1920u, 1080u };
++#endif
++
+     VkExtent2D actual;
+     actual.width  = clamp(desired.width,  caps.minImageExtent.width,  caps.maxImageExtent.width);
+     actual.height = clamp(desired.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -617,6 +617,10 @@
+       cachePath = env::getEnvVar("LOCALAPPDATA");
+       #endif
+ 
++      #ifdef __SWITCH__
++      return FilePaths { "sdmc:/switch/fo4/cache", "fo4.dxvk.lut", "fo4.dxvk.bin" };
++      #endif
++
+       if (cachePath.empty())
+         cachePath = env::getEnvVar("XDG_CACHE_HOME");
+ 
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -51,6 +51,7 @@
+   'dxvk_gpu_query.cpp',
+   'dxvk_graphics.cpp',
+   'dxvk_hang.cpp',
++  'dxvk_f4_fsr3.cpp',
+   'dxvk_image.cpp',
+   'dxvk_implicit_resolve.cpp',
+   'dxvk_instance.cpp',
+--- a/src/dxvk/shaders/dxvk_present_frag_blit.frag
++++ b/src/dxvk/shaders/dxvk_present_frag_blit.frag
+@@ -7,31 +7,68 @@
+ layout(location = 0) in  vec2 i_coord;
+ layout(location = 0) out vec4 o_color;
+ 
++// f4: making the picture larger. DXVK's own way (below) blends neighbours, which looks soft at 720p on a 1080p screen. Here: a cubic filter over 4x4
++// pixels with some sharpening, held inside the range of the pixels around so that edges get no halos. Worked out on square roots, about as the eye sees.
++vec3 f4_load(ivec2 p) {
++  p = clamp(p, src_offset, src_offset + src_extent - 1);
++  return sqrt(max(input_to_sc_rgb(texelFetch(s_image, p, 0)).rgb, vec3(0.0f)));
++}
++
++vec4 f4_weights(float f) {
++  const float a = -0.6f;
++  vec4 x = vec4(1.0f + f, f, 1.0f - f, 2.0f - f);
++  vec4 x2 = x * x, x3 = x2 * x;
++  return vec4(
++    a * x3.x - 5.0f * a * x2.x + 8.0f * a * x.x - 4.0f * a,
++    (a + 2.0f) * x3.y - (a + 3.0f) * x2.y + 1.0f,
++    (a + 2.0f) * x3.z - (a + 3.0f) * x2.z + 1.0f,
++    a * x3.w - 5.0f * a * x2.w + 8.0f * a * x.w - 4.0f * a);
++}
++
++vec3 f4_enlarge(vec2 coord) {
++  const float sharpen = 0.35f;
++  vec2 pos = coord - 0.5f;
++  ivec2 base = ivec2(floor(pos));
++  vec2 f = pos - vec2(base);
++  vec4 wx = f4_weights(f.x), wy = f4_weights(f.y);
++  vec3 sum = vec3(0.0f), blur = vec3(0.0f), lo = vec3(1e10f), hi = vec3(0.0f);
++
++  for (int y = 0; y < 4; y++) {
++    for (int x = 0; x < 4; x++) {
++      vec3 c = f4_load(base + ivec2(x - 1, y - 1));
++      bool cx = x == 1 || x == 2, cy = y == 1 || y == 2;
++      sum += c * (wx[x] * wy[y]);
++
++      if (cx || cy) {   // without the four corners
++        blur += c * (cx && cy ? 0.125f : 0.0625f);
++        lo = min(lo, c);
++        hi = max(hi, c);
++      }
++    }
++  }
++
++  vec3 color = clamp(sum + sharpen * (sum - blur), lo, hi);
++  return color * color;
++}
++
+ void main() {
+   vec2 coord = vec2(src_offset) + vec2(src_extent) * i_coord;
+   vec2 delta = vec2(dFdx(coord.x), dFdy(coord.y));
+ 
+-  ivec2 i_coord = ivec2(coord);
+-  vec2  f_coord = fract(coord);
+-
+   if (all(lessThan(delta, vec2(1.0f)))) {
+-    // Map pixel rectangle to source image. If it is entirely contained within one
+-    // source pixel, just sample that pixel, otherwise do a linear interpolation.
+-    // For even scaling factors, this is essentially integer scaling.
+-    vec2 lo = max(coord - 0.5f * delta, vec2(src_offset));
+-    vec2 hi = min(coord + 0.5f * delta, vec2(src_offset + src_extent - 1));
+-
+-    i_coord = ivec2(lo);
+-    f_coord = mix((hi - floor(hi)) / delta, vec2(0.0), equal(floor(lo), floor(hi)));
++    o_color = vec4(f4_enlarge(coord), 1.0f);
++  } else {
++    ivec2 i_coord = ivec2(coord);
++    vec2  f_coord = fract(coord);
++
++    // Manually interpolate in the correct color space
++    o_color = mix(mix(input_to_sc_rgb(texelFetch(s_image, i_coord + ivec2(0, 0), 0)),
++                      input_to_sc_rgb(texelFetch(s_image, i_coord + ivec2(1, 0), 0)), f_coord.x),
++                  mix(input_to_sc_rgb(texelFetch(s_image, i_coord + ivec2(0, 1), 0)),
++                      input_to_sc_rgb(texelFetch(s_image, i_coord + ivec2(1, 1), 0)), f_coord.x),
++                  f_coord.y);
+   }
+ 
+-  // Manually interpolate in the correct color space
+-  o_color = mix(mix(input_to_sc_rgb(texelFetch(s_image, i_coord + ivec2(0, 0), 0)),
+-                    input_to_sc_rgb(texelFetch(s_image, i_coord + ivec2(1, 0), 0)), f_coord.x),
+-                mix(input_to_sc_rgb(texelFetch(s_image, i_coord + ivec2(0, 1), 0)),
+-                    input_to_sc_rgb(texelFetch(s_image, i_coord + ivec2(1, 1), 0)), f_coord.x),
+-                f_coord.y);
+-
+   o_color = composite_image(o_color);
+   o_color = sc_rgb_to_output(o_color);
+ }
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -1716,6 +1716,16 @@
+ 
+ 
+   Config Config::getAppConfig(const std::string& appName) {
++#ifdef __SWITCH__
++    // f4: the graphics memory is the app's own memory. The game takes what the adapter reports, less 640 MB, for its textures, so it gets
++    // a size that leaves enough for everything else. dxvk.conf next to the game can change all of this.
++    Config f4Config(OptionMap {
++      { "dxgi.maxDeviceMemory",         "3072" },
++      { "dxgi.maxSharedMemory",         "1024" },
++      { "dxvk.numCompilerThreads",      "4" },
++    });
++    return f4Config;
++#endif
+     const Config* config = nullptr;
+ 
+     if (env::getEnvVar("SteamDeck") == "1")
+@@ -1749,7 +1759,11 @@
+     std::string confLine = env::getEnvVar("DXVK_CONFIG");
+ 
+     if (filePath == "")
++#ifdef __SWITCH__
++      filePath = "sdmc:/switch/fo4/dxvk.conf";
++#else
+       filePath = "dxvk.conf";
++#endif
+ 
+     // Open the file if it exists
+     std::ifstream stream(str::topath(filePath.c_str()).c_str());
+--- a/src/util/log/log.cpp
++++ b/src/util/log/log.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include "../util_env.h"
+ 
++#ifdef F4_LOG   // f4: to the port's own log
++extern "C" void f4_log(const char *fmt, ...);
++#endif
++
+ namespace dxvk {
+   
+   Logger::Logger(const std::string& fileName)
+@@ -61,7 +65,11 @@
+         if (ntdll)
+           m_wineLogOutput = reinterpret_cast<PFN_wineLogOutput>(GetProcAddress(ntdll, "__wine_dbg_output"));
+ #endif
++#ifdef F4_LOG
++        std::string path;
++#else
+         auto path = getFileName(m_fileName);
++#endif
+ 
+         if (!path.empty())
+           m_fileStream = std::ofstream(str::topath(path.c_str()).c_str());
+@@ -107,9 +115,13 @@
+           // compiled as gui apps anyway, and emitting anything to the standard
+           // output streams can crash certain games.
+ #else
++#ifdef F4_LOG
++          f4_log("%s", adjusted.c_str());
++#else
+           // For native builds, logging to stderr should be fine.
+           std::cerr << adjusted;
+ #endif
++#endif
+         }
+ 
+         if (m_fileStream) {
+--- a/src/util/thread.cpp
++++ b/src/util/thread.cpp
+@@ -112,3 +112,50 @@
+ }
+ 
+ #endif
++
++
++#ifdef __SWITCH__
++#include <cstdlib>
++extern "C" __attribute__((weak)) void f4_place_thread(int role);   // 3: a thread of the renderer
++extern "C" __attribute__((weak)) int  f4_core_count(void);
++
++namespace dxvk {
++
++  static constexpr size_t F4StackSize = 8u << 20;
++
++  static void* threadEntry(void* arg) {
++    std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
++    if (f4_place_thread) f4_place_thread(3);
++    (*fn)();
++    return nullptr;
++  }
++
++  void thread::start(std::function<void()>&& fn) {
++    auto arg = std::make_unique<std::function<void()>>(std::move(fn));
++    m_stack = std::malloc(F4StackSize + 0x1000);
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    int r = m_stack ? 0 : -1;
++    if (!r) r = pthread_attr_setstack(&attr, reinterpret_cast<void*>((uintptr_t(m_stack) + 0xfff) & ~uintptr_t(0xfff)), F4StackSize);
++    if (!r) r = pthread_create(&m_thread, &attr, threadEntry, arg.get());
++    pthread_attr_destroy(&attr);
++    if (r) {
++      std::free(m_stack); m_stack = nullptr;
++      throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "Failed to create thread");
++    }
++    arg.release();
++    m_joinable = true;
++  }
++
++  void thread::join() {
++    pthread_join(m_thread, nullptr);
++    m_joinable = false;
++    std::free(m_stack); m_stack = nullptr;
++  }
++
++  uint32_t thread::hardware_concurrency() {
++    return f4_core_count ? uint32_t(f4_core_count()) : 6u;
++  }
++
++}
++#endif
+--- a/src/util/thread.h
++++ b/src/util/thread.h
+@@ -1,6 +1,9 @@
+ #pragma once
+ 
+ #include <chrono>
++#ifdef __SWITCH__
++#include <pthread.h>
++#endif
+ #include <condition_variable>
+ #include <functional>
+ #include <mutex>
+@@ -355,6 +358,61 @@
+ 
+   };
+ 
++#elif defined(__SWITCH__)
++
++  // f4: like std::thread, but with a stack that is large enough for the driver's shader compiler (newlib gives 128 KB), and on a core
++  // that f4_place_thread (the app, optional) picks. Large stacks must come from malloc.
++  class thread {
++
++  public:
++
++    using id = std::thread::id;
++    using native_handle_type = pthread_t;
++
++    thread() { }
++
++    template<typename Fn, typename = std::enable_if_t<!std::is_same_v<std::decay_t<Fn>, thread>>>
++    explicit thread(Fn&& fn) { start(std::function<void()>(std::forward<Fn>(fn))); }
++
++    ~thread() { if (m_joinable) std::terminate(); }
++
++    thread(thread&& other) { swap(other); }
++    thread& operator = (thread&& other) { if (m_joinable) std::terminate(); swap(other); return *this; }
++
++    void swap(thread& other) { std::swap(m_thread, other.m_thread); std::swap(m_joinable, other.m_joinable); std::swap(m_stack, other.m_stack); }
++    bool joinable() const { return m_joinable; }
++    void join();
++    void detach() { pthread_detach(m_thread); m_joinable = false; }   // its stack stays allocated
++    native_handle_type native_handle() const { return m_thread; }
++    void set_priority(ThreadPriority) { }
++    static uint32_t hardware_concurrency();
++
++  private:
++
++    pthread_t m_thread   = { };
++    void*     m_stack    = nullptr;
++    bool      m_joinable = false;
++
++    void start(std::function<void()>&& fn);
++
++  };
++
++  using mutex              = std::mutex;
++  using shared_mutex       = std::shared_mutex;
++  using recursive_mutex    = std::recursive_mutex;
++  using condition_variable = std::condition_variable;
++
++  namespace this_thread {
++    inline void yield() {
++      std::this_thread::yield();
++    }
++
++    uint32_t get_id();
++
++    inline bool isInModuleDetachment() {
++      return false;
++    }
++  }
+ #else
+   class thread : public std::thread {
+   public:
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -99,6 +99,8 @@
+     exePath.resize(len + 1);
+ 
+     return str::fromws(exePath.data());
++#elif defined(__SWITCH__)
++    return "sdmc:/switch/fo4/Fallout4.exe";   // f4: also the name DXVK's settings for the game go by
+ #elif defined(__linux__)
+     std::array<char, PATH_MAX> exePath = {};
+ 
+@@ -147,7 +149,8 @@
+ #else
+     std::array<char, 16> posixName = {};
+     dxvk::str::strlcpy(posixName.data(), name.c_str(), 16);
+-#ifdef __APPLE__
++#ifdef __SWITCH__
++#elif defined(__APPLE__)
+     ::pthread_setname_np(posixName.data());
+ #else
+     ::pthread_setname_np(pthread_self(), posixName.data());
+--- a/src/util/util_string.cpp
++++ b/src/util/util_string.cpp
+@@ -217,12 +217,12 @@
+   }
+ 
+ 
+-  std::wstring tows(const char* mbs) {
++  std::basic_string<WCHAR> tows(const char* mbs) {
+     size_t srcLen = length(mbs);
+-    size_t dstLen = transcodeString<wchar_t>(
++    size_t dstLen = transcodeString<WCHAR>(
+       nullptr, 0, mbs, srcLen);
+ 
+-    std::wstring result;
++    std::basic_string<WCHAR> result;
+     result.resize(dstLen);
+ 
+     transcodeString(result.data(),
+--- a/src/util/util_string.h
++++ b/src/util/util_string.h
+@@ -175,7 +175,7 @@
+    * \param [in] mbs Null-terminated string
+    * \returns Wide string object
+    */
+-  std::wstring tows(const char* mbs);
++  std::basic_string<WCHAR> tows(const char* mbs);
+ 
+ #ifdef _WIN32
+   using path_string = std::wstring;
+--- a/src/util/util_time.h
++++ b/src/util/util_time.h
+@@ -5,7 +5,7 @@
+ 
+ #if defined(_WIN32) && !defined(__WINE__)
+ #include <windows.h>
+-#elif defined(__linux__)
++#elif defined(__linux__) || defined(__SWITCH__)
+ #include <time.h>
+ #endif
+ 
+@@ -66,7 +66,7 @@
+       return VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT;
+     }
+   };
+-#elif defined(__linux__)
++#elif defined(__linux__) || defined(__SWITCH__)
+   struct high_resolution_clock {
+     static constexpr bool is_steady = true;
+ 
+@@ -99,7 +99,11 @@
+     }
+ 
+     static VkTimeDomainKHR get_vk_time_domain() {
++#ifdef __SWITCH__
++      return VK_TIME_DOMAIN_MAX_ENUM_KHR;
++#else
+       return VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT;
++#endif
+     }
+   };
+ #else
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -1,12 +1,19 @@
+ #pragma once
+ 
+-#if defined(__unix__)
++#if defined(__unix__) || defined(__SWITCH__)
+ 
+ #include <windows.h>
++#ifndef __SWITCH__
+ #include <dlfcn.h>
++#endif
+ 
+ #include "log/log.h"
+ 
++#ifdef __SWITCH__   // f4: nothing can be loaded at run time
++inline HMODULE LoadLibraryA(LPCSTR) { return nullptr; }
++inline void FreeLibrary(HMODULE) { }
++inline void* GetProcAddress(HMODULE, LPCSTR) { return nullptr; }
++#else
+ inline HMODULE LoadLibraryA(LPCSTR lpLibFileName) {
+   return dlopen(lpLibFileName, RTLD_NOW);
+ }
+@@ -21,6 +28,7 @@
+ 
+   return dlsym(module, lpProcName);
+ }
++#endif
+ 
+ inline HANDLE CreateSemaphoreA(
+         SECURITY_ATTRIBUTES*  lpSemaphoreAttributes,
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -7,9 +7,16 @@
+ #include "../util/util_string.h"
+ #include "../util/util_win32_compat.h"
+ 
++#ifdef __SWITCH__   // f4: the driver is linked in
++extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char*);
++#endif
++
+ namespace dxvk::vk {
+ 
+   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
++#ifdef __SWITCH__
++    return std::make_pair(HMODULE(nullptr), &::vkGetInstanceProcAddr);
++#else
+     static const std::array dllNames = {
+ #ifdef _WIN32
+       "winevulkan.dll",
+@@ -42,6 +49,7 @@
+ 
+     Logger::err("Vulkan: vkGetInstanceProcAddr not found");
+     return { };
++#endif
+   }
+ 
+   LibraryLoader::LibraryLoader() {
+--- a/src/wsi/f4/wsi_f4.cpp
++++ b/src/wsi/f4/wsi_f4.cpp
+@@ -0,0 +1,223 @@
++// f4: the window system of the port. On the Switch there is one screen and one window, libnx's default window, which the driver draws to through
++// VK_NN_vi_surface; on the PC (tests) a surface that shows nothing, VK_EXT_headless_surface. Whatever HWND the game gives is that one window.
++#if defined(DXVK_WSI_F4)
++
++#ifdef __SWITCH__
++extern "C" {
++#include <switch/types.h>
++#include <switch/result.h>
++#include <switch/display/native_window.h>
++#include <switch/services/applet.h>
++}
++#define VK_USE_PLATFORM_VI_NN 1
++#endif
++
++#include "../wsi_platform.h"
++#include "../../util/log/log.h"
++#include "../../util/util_string.h"
++
++#ifdef __SWITCH__
++#include <vulkan/vulkan_vi.h>
++#endif
++
++#include <cstring>
++
++// the size the game was started with; the app may change it before the device is made
++extern "C" { __attribute__((weak)) uint32_t f4_screen_width = 1920, f4_screen_height = 1080; }
++
++namespace dxvk::wsi {
++
++  class F4WsiDriver : public WsiDriver {
++
++  public:
++
++    // Platform
++     std::vector<const char *> getInstanceExtensions() override;
++
++    // Monitor
++     HMONITOR getDefaultMonitor() override;
++
++     HMONITOR enumMonitors(uint32_t index) override;
++
++     HMONITOR enumMonitors(const LUID *adapterLUID[], uint32_t numLUIDs, uint32_t index) override;
++
++     bool getDisplayName(
++            HMONITOR         hMonitor,
++            WCHAR            (&Name)[32]) override;
++
++     bool getDesktopCoordinates(
++            HMONITOR         hMonitor,
++            RECT*            pRect) override;
++
++     bool getDisplayMode(
++            HMONITOR         hMonitor,
++            uint32_t         modeNumber,
++            WsiMode*         pMode) override;
++
++     bool getCurrentDisplayMode(
++            HMONITOR         hMonitor,
++            WsiMode*         pMode) override;
++
++     bool getDesktopDisplayMode(
++            HMONITOR         hMonitor,
++            WsiMode*         pMode) override;
++
++     WsiEdidData getMonitorEdid(HMONITOR hMonitor) override;
++
++    // Window
++
++     void getWindowSize(
++            HWND      hWindow,
++            uint32_t* pWidth,
++            uint32_t* pHeight) override;
++
++     void resizeWindow(
++            HWND             hWindow,
++            DxvkWindowState* pState,
++            uint32_t         width,
++            uint32_t         height) override;
++
++     void saveWindowState(
++            HWND             hWindow,
++            DxvkWindowState* pState,
++            bool             saveStyle) override;
++
++     void restoreWindowState(
++            HWND             hWindow,
++            DxvkWindowState* pState,
++            bool             restoreCoordinates) override;
++
++     bool setWindowMode(
++            HMONITOR         hMonitor,
++            HWND             hWindow,
++            DxvkWindowState* pState,
++      const WsiMode&         mode) override;
++
++     bool enterFullscreenMode(
++            HMONITOR         hMonitor,
++            HWND             hWindow,
++            DxvkWindowState* pState,
++            [[maybe_unused]]
++            bool             modeSwitch) override;
++
++     bool leaveFullscreenMode(
++            HWND             hWindow,
++            DxvkWindowState* pState) override;
++
++     bool restoreDisplayMode() override;
++
++     HMONITOR getWindowMonitor(HWND hWindow) override;
++
++     bool isWindow(HWND hWindow) override;
++
++     bool isMinimized(HWND hWindow) override;
++
++     bool isOccluded(HWND hWindow) override;
++
++     void updateFullscreenWindow(
++            HMONITOR hMonitor,
++            HWND     hWindow,
++            bool     forceTopmost) override;
++
++     VkResult createSurface(
++            HWND                hWindow,
++            PFN_vkGetInstanceProcAddr pfnVkGetInstanceProcAddr,
++            VkInstance          instance,
++            VkSurfaceKHR*       pSurface) override;
++  };
++
++
++  static const HMONITOR F4Monitor = reinterpret_cast<HMONITOR>(uintptr_t(1));
++
++  // what a display of a PC would offer; the first is the present one
++  static const std::array<std::pair<uint32_t, uint32_t>, 4> F4Modes = {{ { 0, 0 }, { 1920, 1080 }, { 1600, 900 }, { 1280, 720 } }};
++
++  static bool f4Mode(uint32_t index, WsiMode* pMode) {
++    if (index >= F4Modes.size())
++      return false;
++
++    pMode->width        = index ? F4Modes[index].first  : f4_screen_width;
++    pMode->height       = index ? F4Modes[index].second : f4_screen_height;
++    pMode->refreshRate  = WsiRational { 60, 1 };
++    pMode->bitsPerPixel = 32;
++    pMode->interlaced   = false;
++    return true;
++  }
++
++  std::vector<const char*> F4WsiDriver::getInstanceExtensions() {
++#ifdef __SWITCH__
++    return { VK_KHR_SURFACE_EXTENSION_NAME, VK_NN_VI_SURFACE_EXTENSION_NAME };
++#else
++    return { VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME };
++#endif
++  }
++
++  HMONITOR F4WsiDriver::getDefaultMonitor() { return F4Monitor; }
++  HMONITOR F4WsiDriver::enumMonitors(uint32_t index) { return index ? nullptr : F4Monitor; }
++  HMONITOR F4WsiDriver::enumMonitors(const LUID*[], uint32_t, uint32_t index) { return enumMonitors(index); }
++
++  bool F4WsiDriver::getDisplayName(HMONITOR hMonitor, WCHAR (&Name)[32]) {
++    static const char16_t name[] = u"\\\\.\\DISPLAY1";
++    std::memset(Name, 0, sizeof(Name));
++    std::memcpy(Name, name, sizeof(name));
++    return hMonitor == F4Monitor;
++  }
++
++  bool F4WsiDriver::getDesktopCoordinates(HMONITOR hMonitor, RECT* pRect) {
++    pRect->left = 0; pRect->top = 0; pRect->right = LONG(f4_screen_width); pRect->bottom = LONG(f4_screen_height);
++    return hMonitor == F4Monitor;
++  }
++
++  bool F4WsiDriver::getDisplayMode(HMONITOR hMonitor, uint32_t modeNumber, WsiMode* pMode) { return hMonitor == F4Monitor && f4Mode(modeNumber, pMode); }
++  bool F4WsiDriver::getCurrentDisplayMode(HMONITOR hMonitor, WsiMode* pMode) { return getDisplayMode(hMonitor, 0, pMode); }
++  bool F4WsiDriver::getDesktopDisplayMode(HMONITOR hMonitor, WsiMode* pMode) { return getDisplayMode(hMonitor, 0, pMode); }
++  WsiEdidData F4WsiDriver::getMonitorEdid(HMONITOR) { return { }; }
++
++  void F4WsiDriver::getWindowSize(HWND, uint32_t* pWidth, uint32_t* pHeight) {
++    if (pWidth)  *pWidth  = f4_screen_width;
++    if (pHeight) *pHeight = f4_screen_height;
++  }
++
++  void F4WsiDriver::resizeWindow(HWND, DxvkWindowState*, uint32_t, uint32_t) { }
++  void F4WsiDriver::saveWindowState(HWND, DxvkWindowState*, bool) { }
++  void F4WsiDriver::restoreWindowState(HWND, DxvkWindowState*, bool) { }
++  bool F4WsiDriver::setWindowMode(HMONITOR, HWND, DxvkWindowState*, const WsiMode&) { return true; }
++  bool F4WsiDriver::enterFullscreenMode(HMONITOR, HWND, DxvkWindowState*, bool) { return true; }
++  bool F4WsiDriver::leaveFullscreenMode(HWND, DxvkWindowState*) { return true; }
++  bool F4WsiDriver::restoreDisplayMode() { return true; }
++  HMONITOR F4WsiDriver::getWindowMonitor(HWND) { return F4Monitor; }
++  bool F4WsiDriver::isWindow(HWND) { return true; }
++  bool F4WsiDriver::isMinimized(HWND) { return false; }
++  bool F4WsiDriver::isOccluded(HWND) { return false; }
++  void F4WsiDriver::updateFullscreenWindow(HMONITOR, HWND, bool) { }
++
++  VkResult F4WsiDriver::createSurface(HWND, PFN_vkGetInstanceProcAddr getProc, VkInstance instance, VkSurfaceKHR* pSurface) {
++#ifdef __SWITCH__
++    auto create = reinterpret_cast<PFN_vkCreateViSurfaceNN>(getProc(instance, "vkCreateViSurfaceNN"));
++    NWindow* window = nwindowGetDefault();
++    nwindowSetDimensions(window, f4_screen_width, f4_screen_height);   // the system scales it to the panel or the TV
++    VkViSurfaceCreateInfoNN info = { VK_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN };
++    info.window = window;
++#else
++    auto create = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(getProc(instance, "vkCreateHeadlessSurfaceEXT"));
++    VkHeadlessSurfaceCreateInfoEXT info = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT };
++#endif
++
++    if (!create) {
++      Logger::err("F4 WSI: the driver cannot make a surface");
++      return VK_ERROR_EXTENSION_NOT_PRESENT;
++    }
++
++    return create(instance, &info, nullptr, pSurface);
++  }
++
++  static bool createF4WsiDriver(WsiDriver** driver) {
++    *driver = new F4WsiDriver();
++    return true;
++  }
++
++  WsiBootstrap F4WSI = { "F4", createF4WsiDriver };
++
++}
++
++#endif
+--- a/src/wsi/wsi_edid.cpp
++++ b/src/wsi/wsi_edid.cpp
+@@ -1,52 +1,10 @@
+-extern "C" {
+-#include "libdisplay-info/info.h"
+-#include "libdisplay-info/edid.h"
+-}
+-
++// f4: neither the Switch nor the tests on the PC have an EDID, so libdisplay-info is left out
+ #include "wsi_edid.h"
+ 
+-#include "../util/util_string.h"
+-#include "../util/log/log.h"
+-
+ namespace dxvk::wsi {
+ 
+-  std::optional<WsiDisplayMetadata> parseColorimetryInfo(
+-    const WsiEdidData&        edidData) {
+-    WsiDisplayMetadata metadata = {};
+-
+-    di_info* info = di_info_parse_edid(edidData.data(), edidData.size());
+-
+-    if (!info) {
+-      Logger::err(str::format("wsi: parseColorimetryInfo: Failed to get parse edid."));
+-      return std::nullopt;
+-    }
+-
+-    const di_edid* edid = di_info_get_edid(info);
+-
+-    const di_edid_chromaticity_coords* chroma = di_edid_get_chromaticity_coords(edid);
+-
+-    const di_hdr_static_metadata* hdr_static_metadata = di_info_get_hdr_static_metadata(info);
+-    const di_supported_signal_colorimetry* colorimetry = di_info_get_supported_signal_colorimetry(info);
+-
+-    if (chroma) {
+-      metadata.redPrimary[0]   = chroma->red_x;
+-      metadata.redPrimary[1]   = chroma->red_y;
+-      metadata.greenPrimary[0] = chroma->green_x;
+-      metadata.greenPrimary[1] = chroma->green_y;
+-      metadata.bluePrimary[0]  = chroma->blue_x;
+-      metadata.bluePrimary[1]  = chroma->blue_y;
+-      metadata.whitePoint[0]   = chroma->white_x;
+-      metadata.whitePoint[1]   = chroma->white_y;
+-    }
+-
+-    metadata.maxFullFrameLuminance = hdr_static_metadata->desired_content_max_frame_avg_luminance;
+-    metadata.minLuminance          = hdr_static_metadata->desired_content_min_luminance;
+-    metadata.maxLuminance          = hdr_static_metadata->desired_content_max_luminance;
+-
+-    metadata.supportsST2084 = chroma && colorimetry->bt2020_rgb && hdr_static_metadata->pq;
+-
+-    di_info_destroy(info);
+-    return metadata;
++  std::optional<WsiDisplayMetadata> parseColorimetryInfo(const WsiEdidData&) {
++    return std::nullopt;
+   }
+ 
+-}
+\ No newline at end of file
++}
+--- a/src/wsi/wsi_platform.cpp
++++ b/src/wsi/wsi_platform.cpp
+@@ -12,6 +12,9 @@
+ #if defined(DXVK_WSI_WIN32)
+     &Win32WSI,
+ #endif
++#if defined(DXVK_WSI_F4)
++    &F4WSI,
++#endif
+ #if defined(DXVK_WSI_SDL3)
+     &Sdl3WSI,
+ #endif
+@@ -39,6 +42,8 @@
+         // for other platforms however we _need_ to know which WSI to use!
+ #if defined(DXVK_WSI_WIN32)
+         hint = "Win32";
++#elif defined(DXVK_WSI_F4)
++        hint = "F4";
+ #else
+         throw DxvkError("DXVK_WSI_DRIVER environment variable unset");
+ #endif
+--- a/src/wsi/wsi_platform.h
++++ b/src/wsi/wsi_platform.h
+@@ -114,6 +114,9 @@
+ #if defined(DXVK_WSI_WIN32)
+   extern WsiBootstrap Win32WSI;
+ #endif
++#if defined(DXVK_WSI_F4)
++  extern WsiBootstrap F4WSI;
++#endif
+ #if defined(DXVK_WSI_SDL3)
+   extern WsiBootstrap Sdl3WSI;
+ #endif
+--- a/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.cpp
++++ b/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.cpp
+@@ -97,19 +97,14 @@
+   if (expr.isConstant())
+     return std::make_optional(bool(expr.getOperand(0)));
+ 
+-  /* Need to clear cache since each expression is evaluated with a
+-   * different set of conditions */
+-  if (!depth)
+-    m_boolOps.clear();
+-
+   /* Look up cached op if we have one, this helps avoid redundantly
+    * evaluating expressions which we can't determine the result of,
+    * or when a subexpression is used in both sides of a boolean op. */
+   if (expr.getDef()) {
+     auto entry = m_boolOps.find(expr.getDef());
+ 
+-    if (entry != m_boolOps.end())
+-      return entry->second;
++    if (entry != m_boolOps.end() && (entry->second.value || depth >= entry->second.depth))
++      return entry->second.value;
+   }
+ 
+   /* Check negation first because that will generally not occur in
+@@ -118,25 +113,25 @@
+     auto value = evaluateBoolExpression(m_builder.getOpForOperand(expr, 0), count, conditions, depth + 1u);
+ 
+     if (value.has_value())
+-      return cacheBoolExpression(expr.getDef(), std::make_optional(!value.value()));
++      return cacheBoolExpression(expr.getDef(), std::make_optional(!value.value()), depth);
+   }
+ 
+   /* Check whether we know anything about the condition itself */
+   for (size_t i = 0u; i < count; i++) {
+     if (conditions[i].def == expr.getDef())
+-      return cacheBoolExpression(expr.getDef(), std::make_optional(conditions[i].value));
++      return cacheBoolExpression(expr.getDef(), std::make_optional(conditions[i].value), depth);
+   }
+ 
+   /* Check whether we can infer that the condition cannot be true
+    * at the same time as another */
+   for (size_t i = 0u; i < count; i++) {
+     if (conditions[i].value && contradicts(expr, m_builder.getOp(conditions[i].def)))
+-      return cacheBoolExpression(expr.getDef(), std::make_optional(false));
++      return cacheBoolExpression(expr.getDef(), std::make_optional(false), depth);
+   }
+ 
+   /* All checks below will recurse */
+   if (depth >= MaxRecursionDepth)
+-    return std::nullopt;
++    return cacheBoolExpression(expr.getDef(), std::nullopt, depth);
+ 
+   /* Recursively evaluate boolean and / or */
+   if (expr.getOpCode() == OpCode::eBAnd || expr.getOpCode() == OpCode::eBOr) {
+@@ -146,7 +141,7 @@
+     auto b = evaluateBoolExpression(m_builder.getOpForOperand(expr, 1), count, conditions, depth + 1);
+ 
+     if (a == std::make_optional(check) || b == std::make_optional(check))
+-      return cacheBoolExpression(expr.getDef(), std::make_optional(check));
++      return cacheBoolExpression(expr.getDef(), std::make_optional(check), depth);
+   }
+ 
+   /* Recursively evaluate boolean eq / ne */
+@@ -157,7 +152,7 @@
+     auto b = evaluateBoolExpression(m_builder.getOpForOperand(expr, 1), count, conditions, depth + 1);
+ 
+     if (a.has_value() && b.has_value())
+-      return cacheBoolExpression(expr.getDef(), std::make_optional((a == b) == check));
++      return cacheBoolExpression(expr.getDef(), std::make_optional((a == b) == check), depth);
+   }
+ 
+   /* For comparisons, check whether we can evaluate the inverse.
+@@ -187,12 +182,12 @@
+         count, conditions, MaxRecursionDepth);
+ 
+       if (flippedValue.has_value())
+-        return cacheBoolExpression(expr.getDef(), std::make_optional(!flippedValue.value()));
++        return cacheBoolExpression(expr.getDef(), std::make_optional(!flippedValue.value()), depth);
+     }
+   }
+ 
+   if (depth + 1u >= MaxRecursionDepth)
+-    return std::nullopt;
++    return cacheBoolExpression(expr.getDef(), std::nullopt, depth);
+ 
+   /* Handle more complex compare patterns. If we know that the left-hand
+    * expression is true, the right must also be true. If the right-hand
+@@ -234,11 +229,11 @@
+         count, conditions, MaxRecursionDepth - 1u);
+ 
+       if (checkValue == std::make_optional(check.second))
+-        return cacheBoolExpression(expr.getDef(), checkValue);
++        return cacheBoolExpression(expr.getDef(), checkValue, depth);
+     }
+   }
+ 
+-  return cacheBoolExpression(expr.getDef(), std::nullopt);
++  return cacheBoolExpression(expr.getDef(), std::nullopt, depth);
+ }
+ 
+ 
+@@ -348,6 +343,7 @@
+ 
+   for (uint32_t i = 1u; i < 3u; i++) {
+     auto cond = makeCondition(selector, i == 1u);
++    m_boolOps.clear();
+ 
+     const auto& oldArg = m_builder.getOpForOperand(*op, i);
+     const auto& newArg = m_builder.getOp(rewriteOp(*op, oldArg, 1, &cond, 0));
+@@ -405,6 +401,7 @@
+       }
+     }
+ 
++    m_boolOps.clear();
+     auto aDef = rewriteOp(*op, a, conditions.size(), conditions.data(), 0);
+ 
+     if (aDef != a.getDef()) {
+@@ -607,13 +604,11 @@
+ }
+ 
+ 
+-std::optional<bool> ConditionPass::cacheBoolExpression(SsaDef def, std::optional<bool> result) {
+-  if (!def)
+-    return result;
+-
+-  auto feedback = m_boolOps.emplace(def, result);
+-  dxbc_spv_assert(feedback.second);
+-  return feedback.first->second;
++std::optional<bool> ConditionPass::cacheBoolExpression(SsaDef def, std::optional<bool> result, size_t depth) {
++  if (def)
++    m_boolOps.insert_or_assign(def, KnownBool { result, depth });
++
++  return result;
+ }
+ 
+ 
+--- a/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.h
++++ b/subprojects/dxbc-spirv/ir/passes/ir_pass_conditions.h
+@@ -50,7 +50,15 @@
+ 
+   Builder& m_builder;
+ 
+-  std::unordered_map<SsaDef, std::optional<bool>> m_boolOps;
++  /* f4: also remembers at which depth nothing could be found out: starting deeper cannot find more. The results stay
++   * valid for as long as the conditions are the same. Without this one shader of Fallout 4 (long chains of and / or)
++   * takes seconds here. */
++  struct KnownBool {
++    std::optional<bool> value = {};
++    size_t              depth = 0u;
++  };
++
++  std::unordered_map<SsaDef, KnownBool> m_boolOps;
+ 
+   std::optional<bool> evaluateBoolExpression(const Op& expr, size_t count, const Condition* conditions, size_t depth);
+ 
+@@ -70,7 +78,7 @@
+ 
+   std::pair<bool, Builder::iterator> resolveRangeCompare(Builder::iterator op);
+ 
+-  std::optional<bool> cacheBoolExpression(SsaDef def, std::optional<bool> result);
++  std::optional<bool> cacheBoolExpression(SsaDef def, std::optional<bool> result, size_t depth);
+ 
+   SsaDef rewriteDef(SsaDef oldDef, SsaDef newDef);
+ 

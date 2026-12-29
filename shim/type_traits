@@ -1,0 +1,6 @@
+// Visual C++ 2012's common_type of two equal numbers: for that compiler ?: of two T&& is a T, by the C++ rules it is a T&&, which then breaks <chrono>.
+#pragma once
+#include_next <type_traits>
+#if _MSC_VER == 1700 && defined(__cplusplus)
+namespace std { template<class T> struct _Common_type<true, T, T> { typedef T type; }; }
+#endif
